@@ -1,16 +1,28 @@
+import sqlite3
+import time
+
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 import backend.app as backend_app
 from backend.app import app
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 client = TestClient(app)
 real_try_gemini = backend_app.try_gemini
+TEST_USER_ID = "11111111-1111-4111-8111-111111111111"
 
 
 @pytest.fixture(autouse=True)
 def isolate_database(tmp_path, monkeypatch):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr(backend_app, "DB_PATH", tmp_path / "test.db")
     monkeypatch.setattr(backend_app, "try_gemini", lambda _: (None, "test fallback"))
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        backend_app.get_current_user,
+        lambda: TEST_USER_ID,
+    )
     backend_app.init_db()
 
 
@@ -18,7 +30,181 @@ def test_health():
     response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+    assert response.json()["database"] == "connected"
     assert "gemini_configured" in response.json()
+
+
+def test_health_reports_database_connection_failure(monkeypatch):
+    def fail_to_connect():
+        raise sqlite3.OperationalError("database unavailable")
+
+    monkeypatch.setattr(backend_app, "connect_database", fail_to_connect)
+    response = client.get("/api/health")
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Database unavailable"
+
+
+def test_private_endpoints_require_a_bearer_token(monkeypatch):
+    monkeypatch.delitem(app.dependency_overrides, backend_app.get_current_user)
+    assert client.get("/api/projects").status_code == 401
+    assert client.post("/api/import", files={"file": ("notes.txt", "notes")}).status_code == 401
+
+
+def test_sqlite_ownership_migration_preserves_unassigned_legacy_projects(tmp_path, monkeypatch):
+    database_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(database_path)
+    conn.execute(
+        "CREATE TABLE projects (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+        "raw_request TEXT NOT NULL, status TEXT NOT NULL, completeness INTEGER NOT NULL, "
+        "analysis TEXT NOT NULL, brief TEXT NOT NULL, created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("legacy-project", "Legacy", "Original request", "Ready", 75, "{}", "{}",
+         "2026-01-01", "2026-01-01"),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(backend_app, "DB_PATH", database_path)
+
+    backend_app.init_db()
+
+    conn = sqlite3.connect(database_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        legacy = conn.execute(
+            "SELECT title, raw_request, owner_id FROM projects WHERE id = ?",
+            ("legacy-project",),
+        ).fetchone()
+        assert dict(legacy) == {
+            "title": "Legacy",
+            "raw_request": "Original request",
+            "owner_id": None,
+        }
+    finally:
+        conn.close()
+
+
+def test_supabase_jwt_is_verified_before_private_api_access(monkeypatch):
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    project_url = "https://briefready-test.supabase.co"
+    monkeypatch.setattr(backend_app, "SUPABASE_URL", project_url)
+
+    class SigningKey:
+        key = private_key.public_key()
+
+    class FakeJwksClient:
+        def get_signing_key_from_jwt(self, token):
+            return SigningKey()
+
+    monkeypatch.setattr(backend_app, "_get_jwks_client", lambda: FakeJwksClient())
+    monkeypatch.delitem(app.dependency_overrides, backend_app.get_current_user)
+    token = jwt.encode(
+        {
+            "sub": TEST_USER_ID,
+            "iss": f"{project_url}/auth/v1",
+            "aud": "authenticated",
+            "role": "authenticated",
+            "exp": int(time.time()) + 60,
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": "test-key"},
+    )
+    response = client.get("/api/projects", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_hs256_access_token_uses_supabase_user_verification(monkeypatch):
+    project_url = "https://briefready-test.supabase.co"
+    monkeypatch.setattr(backend_app, "SUPABASE_URL", project_url)
+    monkeypatch.setattr(backend_app, "SUPABASE_PUBLISHABLE_KEY", "sb_publishable_test")
+
+    class AuthResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return f'{{"id":"{TEST_USER_ID}"}}'.encode()
+
+    def fake_urlopen(request, timeout):
+        assert request.full_url == f"{project_url}/auth/v1/user"
+        assert request.get_header("Apikey") == "sb_publishable_test"
+        assert request.get_header("Authorization").startswith("Bearer ")
+        assert timeout == 5
+        return AuthResponse()
+
+    monkeypatch.setattr(backend_app, "urlopen", fake_urlopen)
+    token = jwt.encode({"sub": TEST_USER_ID}, "test-secret", algorithm="HS256")
+    assert backend_app.verify_supabase_access_token(token) == TEST_USER_ID
+
+
+def test_project_and_brief_data_are_scoped_to_the_owner(monkeypatch):
+    created = client.post("/api/analyse", json={
+        "title": "Owner-scoped",
+        "raw_request": "Build a small website.",
+    })
+    assert created.status_code == 200
+    project_id = created.json()["id"]
+    detail = client.get(f"/api/projects/{project_id}").json()
+    saved = client.put(
+        f"/api/projects/{project_id}/brief",
+        json={"title": detail["title"], "content": detail["brief"]},
+    ).json()
+
+    legacy_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    conn = backend_app.connect_database()
+    try:
+        conn.execute(
+            "INSERT INTO projects "
+            "(id, title, raw_request, status, completeness, analysis, brief, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (legacy_id, "Unassigned legacy", "Old request", "Needs clarification",
+             0, "{}", "{}", "2026-01-01", "2026-01-01"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert [item["id"] for item in client.get("/api/projects").json()] == [project_id]
+    assert "owner_id" not in detail
+
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        backend_app.get_current_user,
+        lambda: "22222222-2222-4222-8222-222222222222",
+    )
+    assert client.get("/api/projects").json() == []
+    assert client.get(f"/api/projects/{project_id}").status_code == 404
+    assert client.get(f"/api/projects/{legacy_id}").status_code == 404
+    assert client.patch(f"/api/projects/{project_id}", json={"title": "Intruder"}).status_code == 404
+    assert client.delete(f"/api/projects/{project_id}").status_code == 404
+    assert client.post(f"/api/projects/{project_id}/answers", json={"answers": {}}).status_code == 404
+    assert client.put(
+        f"/api/projects/{project_id}/brief",
+        json={"title": "Intruder", "content": {}},
+    ).status_code == 404
+    assert client.patch(
+        f"/api/projects/{project_id}/deliverables/{detail['deliverables'][0]['id']}"
+    ).status_code == 404
+    assert client.patch(
+        f"/api/projects/{project_id}/review",
+        json={"reviewer": "developer", "reviewed": True},
+    ).status_code == 404
+    assert client.get("/api/briefs").json() == []
+    assert client.delete(f"/api/briefs/{saved['id']}").status_code == 404
+    assert client.get(f"/api/projects/{project_id}/pdf").status_code == 404
+
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        backend_app.get_current_user,
+        lambda: TEST_USER_ID,
+    )
+    assert client.get(f"/api/projects/{project_id}").status_code == 200
 
 
 def test_gemini_response_is_validated(monkeypatch):
@@ -126,9 +312,10 @@ def test_answers_reanalyse_and_saved_brief_updates_in_place():
     shared = client.get(f"/api/share/{first_save['share_id']}")
     assert shared.status_code == 200
     assert shared.json()["review"]["client_reviewed_at"] is None
+    assert set(shared.json()) == {"title", "content", "review"}
     review = client.patch(
-        f"/api/projects/{project_id}/review",
-        json={"reviewer": "client", "reviewed": True},
+        f"/api/share/{first_save['share_id']}/review",
+        json={"reviewed": True},
     )
     assert review.status_code == 200
     assert client.get(f"/api/share/{first_save['share_id']}").json()["review"]["client_reviewed_at"]
@@ -183,8 +370,8 @@ def test_review_deliverables_and_unclear_follow_up_persist():
 
     review = client.patch(
         f"/api/projects/{project_id}/review",
-        json={"reviewer": "client", "reviewed": True},
+        json={"reviewer": "developer", "reviewed": True},
     )
     assert review.status_code == 200
     refreshed = client.get(f"/api/projects/{project_id}").json()
-    assert refreshed["review"]["client_reviewed_at"]
+    assert refreshed["review"]["developer_reviewed_at"]

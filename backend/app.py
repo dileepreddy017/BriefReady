@@ -4,14 +4,20 @@ import re
 import sqlite3
 import uuid
 import json
+import jwt
 from dotenv import load_dotenv
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Literal, Optional
+from typing import Generator, List, Literal, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request as URLRequest, urlopen
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jwt import PyJWKClient
+from jwt.exceptions import InvalidTokenError, PyJWKClientConnectionError, PyJWKClientError
 from pydantic import BaseModel, Field
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
@@ -20,8 +26,15 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 is_production = bool(os.getenv("RENDER")) or os.getenv("ENVIRONMENT", "").lower() == "production"
 default_db_path = "/var/data/briefready.db" if is_production else str(BASE_DIR / "briefready.db")
-DB_PATH = Path(os.getenv("DB_PATH", default_db_path)).expanduser()
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+DB_PATH = Path(os.getenv("DB_PATH") or default_db_path).expanduser()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_PUBLISHABLE_KEY = (
+    os.getenv("SUPABASE_PUBLISHABLE_KEY")
+    or os.getenv("SUPABASE_ANON_KEY")
+    or ""
+)
+if not os.getenv("DATABASE_URL"):
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 CATEGORIES = [
     "Project Objective",
@@ -37,20 +50,156 @@ def utcnow():
     return datetime.now(timezone.utc).isoformat()
 
 
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+class DatabaseConnection:
+    def __init__(self, connection, is_postgres: bool):
+        self.connection = connection
+        self.is_postgres = is_postgres
+
+    def execute(self, query: str, parameters=()):
+        if self.is_postgres:
+            query = query.replace("?", "%s")
+        return self.connection.execute(query, parameters)
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
+
+
+bearer_auth = HTTPBearer(auto_error=False)
+_jwks_client: Optional[PyJWKClient] = None
+
+
+def _get_jwks_client() -> PyJWKClient:
+    global _jwks_client
+    if _jwks_client is None:
+        _jwks_client = PyJWKClient(
+            f"{SUPABASE_URL}/auth/v1/.well-known/jwks.json",
+            cache_jwk_set=True,
+            lifespan=300,
+            timeout=5,
+        )
+    return _jwks_client
+
+
+def _verify_hs256_access_token(token: str) -> str:
+    if not SUPABASE_PUBLISHABLE_KEY:
+        raise HTTPException(503, "Supabase publishable key is required for HS256 token verification")
+    request = URLRequest(
+        f"{SUPABASE_URL}/auth/v1/user",
+        headers={
+            "apikey": SUPABASE_PUBLISHABLE_KEY,
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            user = json.loads(response.read())
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise HTTPException(401, "Invalid or expired access token") from exc
+        raise HTTPException(503, "Supabase Auth is temporarily unavailable") from exc
+    except (URLError, TimeoutError, ValueError) as exc:
+        raise HTTPException(503, "Supabase Auth is temporarily unavailable") from exc
+
+    try:
+        return str(uuid.UUID(user["id"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(401, "Invalid Supabase user response") from exc
+
+
+def verify_supabase_access_token(token: str) -> str:
+    if not SUPABASE_URL:
+        raise HTTPException(503, "Supabase Auth is not configured")
+    try:
+        header = jwt.get_unverified_header(token)
+    except InvalidTokenError as exc:
+        raise HTTPException(401, "Invalid or expired access token") from exc
+
+    algorithm = header.get("alg")
+    if algorithm == "HS256":
+        return _verify_hs256_access_token(token)
+    if algorithm not in {"ES256", "ES384", "ES512", "EdDSA", "RS256", "RS384", "RS512"}:
+        raise HTTPException(401, "Unsupported access-token signing algorithm")
+
+    try:
+        signing_key = _get_jwks_client().get_signing_key_from_jwt(token).key
+    except PyJWKClientConnectionError as exc:
+        raise HTTPException(503, "Supabase signing keys are temporarily unavailable") from exc
+    except PyJWKClientError as exc:
+        raise HTTPException(401, "Invalid or expired access token") from exc
+
+    issuer = f"{SUPABASE_URL}/auth/v1"
+    try:
+        claims = jwt.decode(
+            token,
+            signing_key,
+            algorithms=[algorithm],
+            audience="authenticated",
+            issuer=issuer,
+            options={"require": ["exp", "iss", "aud", "sub"]},
+        )
+        if claims.get("role") != "authenticated":
+            raise InvalidTokenError("Token is not a user access token")
+        return str(uuid.UUID(claims["sub"]))
+    except (InvalidTokenError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(401, "Invalid or expired access token") from exc
+
+
+def get_current_user(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_auth),
+) -> str:
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            401,
+            "Bearer access token required",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return verify_supabase_access_token(credentials.credentials)
+
+
+def connect_database(database_url: Optional[str] = None) -> DatabaseConnection:
+    database_url = database_url or os.getenv("DATABASE_URL")
+    if database_url:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        connection = psycopg.connect(
+            database_url,
+            row_factory=dict_row,
+            prepare_threshold=None,
+        )
+        return DatabaseConnection(connection, is_postgres=True)
+
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return DatabaseConnection(connection, is_postgres=False)
+
+
+def get_db() -> Generator[DatabaseConnection, None, None]:
+    conn = connect_database()
+    try:
+        yield conn
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
-    conn = get_db()
-    conn.executescript("""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.executescript("""
     CREATE TABLE IF NOT EXISTS projects (
       id TEXT PRIMARY KEY, title TEXT NOT NULL, raw_request TEXT NOT NULL,
       status TEXT NOT NULL, completeness INTEGER NOT NULL,
       analysis TEXT NOT NULL, brief TEXT NOT NULL,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, owner_id TEXT
     );
     CREATE TABLE IF NOT EXISTS questions (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, category TEXT NOT NULL,
@@ -79,12 +228,26 @@ def init_db():
       developer_reviewed_at TEXT, updated_at TEXT NOT NULL,
       FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
     );
-    """)
-    conn.commit()
-    conn.close()
+        """)
+        project_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(projects)")
+        }
+        if "owner_id" not in project_columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN owner_id TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_projects_owner_updated_at "
+            "ON projects(owner_id, updated_at DESC)"
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
-init_db()
+if not os.getenv("DATABASE_URL"):
+    init_db()
 
 origins = [
     origin.strip()
@@ -145,6 +308,20 @@ class BriefUpdate(BaseModel):
 class ReviewUpdate(BaseModel):
     reviewer: Literal["client", "developer"]
     reviewed: bool
+
+
+class ShareReviewUpdate(BaseModel):
+    reviewed: bool
+
+
+def require_owned_project(conn: DatabaseConnection, project_id: str, user_id: str):
+    project = conn.execute(
+        "SELECT * FROM projects WHERE id = ? AND owner_id = ?",
+        (project_id, user_id),
+    ).fetchone()
+    if not project:
+        raise HTTPException(404, "Project not found")
+    return project
 
 
 QUESTION_TEMPLATES = {
@@ -438,12 +615,24 @@ Client request and clarification answers:
 
 @app.get("/api/health")
 def health():
+    try:
+        conn = connect_database()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:
+        raise HTTPException(503, "Database unavailable") from exc
     key_configured = bool(os.getenv("GEMINI_API_KEY"))
     return {"status": "ok", "database": "connected", "gemini_configured": key_configured}
 
 
 @app.post("/api/analyse")
-def analyse(request: GenerateRequest):
+def analyse(
+    request: GenerateRequest,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
     ai_result, ai_status = try_gemini(request.raw_request)
     analysis = ai_result or classify_categories(request.raw_request)
     analysis.ai_status = ai_status
@@ -452,11 +641,12 @@ def analyse(request: GenerateRequest):
     project_id = str(uuid.uuid4())
     now = utcnow()
     status = "Ready for planning" if analysis.completeness >= 75 else "Needs clarification"
-    conn = get_db()
     conn.execute(
-        "INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO projects "
+        "(id, title, raw_request, status, completeness, analysis, brief, created_at, updated_at, owner_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (project_id, title, request.raw_request, status, analysis.completeness,
-         analysis.model_dump_json(), __import__("json").dumps(brief), now, now),
+         analysis.model_dump_json(), __import__("json").dumps(brief), now, now, user_id),
     )
     for question in sorted(analysis.questions, key=lambda item: item.priority):
         conn.execute(
@@ -474,7 +664,6 @@ def analyse(request: GenerateRequest):
     )
     record_requirement_history(conn, project_id, "Initial analysis", analysis, brief, now)
     conn.commit()
-    conn.close()
     return {
         "id": project_id,
         "title": title,
@@ -486,29 +675,40 @@ def analyse(request: GenerateRequest):
 
 
 @app.get("/api/projects")
-def projects():
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
+def projects(
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    rows = conn.execute(
+        "SELECT * FROM projects WHERE owner_id = ? ORDER BY updated_at DESC",
+        (user_id,),
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item.pop("owner_id", None)
+        result.append(item)
+    return result
 
 
 @app.get("/api/projects/{project_id}")
-def project_detail(project_id: str):
-    conn = get_db()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not project:
-        conn.close()
-        raise HTTPException(404, "Project not found")
+def project_detail(
+    project_id: str,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    project = require_owned_project(conn, project_id, user_id)
     questions = conn.execute("SELECT * FROM questions WHERE project_id = ? ORDER BY priority, created_at", (project_id,)).fetchall()
     deliverables = conn.execute("SELECT * FROM deliverables WHERE project_id = ?", (project_id,)).fetchall()
+    history_tie_breaker = "history_order DESC" if conn.is_postgres else "rowid DESC"
     history = conn.execute(
-        "SELECT id, event, snapshot, created_at FROM requirement_history WHERE project_id = ? ORDER BY created_at DESC, rowid DESC",
+        "SELECT id, event, snapshot, created_at FROM requirement_history "
+        f"WHERE project_id = ? ORDER BY created_at DESC, {history_tie_breaker}",
         (project_id,),
     ).fetchall()
     review = conn.execute("SELECT * FROM project_reviews WHERE project_id = ?", (project_id,)).fetchone()
-    conn.close()
     data = dict(project)
+    data.pop("owner_id", None)
     data["analysis"] = __import__("json").loads(project["analysis"])
     data["brief"] = __import__("json").loads(project["brief"])
     data["questions"] = [dict(row) for row in questions]
@@ -525,23 +725,27 @@ def project_detail(project_id: str):
 
 
 @app.patch("/api/projects/{project_id}")
-def update_project(project_id: str, payload: dict):
-    conn = get_db()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not project:
-        conn.close()
-        raise HTTPException(404, "Project not found")
+def update_project(
+    project_id: str,
+    payload: dict,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    project = require_owned_project(conn, project_id, user_id)
     title = payload.get("title", project["title"])
     status = payload.get("status", project["status"])
     conn.execute("UPDATE projects SET title = ?, status = ?, updated_at = ? WHERE id = ?", (title, status, utcnow(), project_id))
     conn.commit()
-    conn.close()
     return {"id": project_id, "title": title, "status": status}
 
 
 @app.delete("/api/projects/{project_id}")
-def delete_project(project_id: str):
-    conn = get_db()
+def delete_project(
+    project_id: str,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    require_owned_project(conn, project_id, user_id)
     conn.execute("DELETE FROM deliverables WHERE project_id = ?", (project_id,))
     conn.execute("DELETE FROM questions WHERE project_id = ?", (project_id,))
     conn.execute("DELETE FROM briefs WHERE project_id = ?", (project_id,))
@@ -549,24 +753,23 @@ def delete_project(project_id: str):
     conn.execute("DELETE FROM project_reviews WHERE project_id = ?", (project_id,))
     conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     conn.commit()
-    conn.close()
     return {"deleted": True}
 
 
 @app.post("/api/projects/{project_id}/answers")
-def submit_answers(project_id: str, payload: AnswerRequest):
-    conn = get_db()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not project:
-        conn.close()
-        raise HTTPException(404, "Project not found")
+def submit_answers(
+    project_id: str,
+    payload: AnswerRequest,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    project = require_owned_project(conn, project_id, user_id)
     for question_id, answer in payload.answers.items():
         question = conn.execute(
             "SELECT id FROM questions WHERE id = ? AND project_id = ?",
             (question_id, project_id),
         ).fetchone()
         if not question:
-            conn.close()
             raise HTTPException(400, "A clarification question does not belong to this project")
         conn.execute(
             "UPDATE questions SET answer = ? WHERE id = ? AND project_id = ?",
@@ -610,7 +813,6 @@ def submit_answers(project_id: str, payload: AnswerRequest):
     )
     record_requirement_history(conn, project_id, "Clarification responses analysed", analysis, brief, now)
     conn.commit()
-    conn.close()
     return {
         "completeness": analysis.completeness,
         "answered": len(answered_rows),
@@ -620,12 +822,13 @@ def submit_answers(project_id: str, payload: AnswerRequest):
 
 
 @app.put("/api/projects/{project_id}/brief")
-def save_brief(project_id: str, payload: BriefUpdate):
-    conn = get_db()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not project:
-        conn.close()
-        raise HTTPException(404, "Project not found")
+def save_brief(
+    project_id: str,
+    payload: BriefUpdate,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    project = require_owned_project(conn, project_id, user_id)
     now = utcnow()
     content = __import__("json").dumps(payload.content)
     previous_brief = json.loads(project["brief"])
@@ -658,15 +861,19 @@ def save_brief(project_id: str, payload: BriefUpdate):
             now,
         )
     conn.commit()
-    conn.close()
     return {"id": brief_id, "share_id": share_id, "title": payload.title}
 
 
 @app.get("/api/briefs")
-def briefs():
-    conn = get_db()
-    rows = conn.execute("SELECT b.*, p.raw_request FROM briefs b JOIN projects p ON p.id = b.project_id ORDER BY b.updated_at DESC").fetchall()
-    conn.close()
+def briefs(
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    rows = conn.execute(
+        "SELECT b.*, p.raw_request FROM briefs b JOIN projects p ON p.id = b.project_id "
+        "WHERE p.owner_id = ? ORDER BY b.updated_at DESC",
+        (user_id,),
+    ).fetchall()
     result = []
     for row in rows:
         item = dict(row)
@@ -676,60 +883,99 @@ def briefs():
 
 
 @app.get("/api/share/{share_id}")
-def shared_brief(share_id: str):
-    conn = get_db()
+def shared_brief(share_id: str, conn: DatabaseConnection = Depends(get_db)):
     row = conn.execute(
-        """SELECT b.*, p.raw_request, r.client_reviewed_at, r.developer_reviewed_at
+        """SELECT b.title, b.content, r.client_reviewed_at
         FROM briefs b JOIN projects p ON p.id = b.project_id
         LEFT JOIN project_reviews r ON r.project_id = p.id
         WHERE b.share_id = ?""",
         (share_id,),
     ).fetchone()
-    conn.close()
     if not row:
         raise HTTPException(404, "Shared brief not found")
     item = dict(row)
     item["content"] = __import__("json").loads(item["content"])
-    item["review"] = {
-        "client_reviewed_at": item.pop("client_reviewed_at"),
-        "developer_reviewed_at": item.pop("developer_reviewed_at"),
-    }
+    item["review"] = {"client_reviewed_at": item.pop("client_reviewed_at")}
     return item
 
 
+@app.patch("/api/share/{share_id}/review")
+def update_shared_client_review(
+    share_id: str,
+    payload: ShareReviewUpdate,
+    conn: DatabaseConnection = Depends(get_db),
+):
+    brief = conn.execute(
+        "SELECT project_id FROM briefs WHERE share_id = ?",
+        (share_id,),
+    ).fetchone()
+    if not brief:
+        raise HTTPException(404, "Shared brief not found")
+    now = utcnow()
+    conn.execute(
+        "INSERT INTO project_reviews (project_id, updated_at) VALUES (?, ?) "
+        "ON CONFLICT(project_id) DO NOTHING",
+        (brief["project_id"], now),
+    )
+    reviewed_at = now if payload.reviewed else None
+    conn.execute(
+        "UPDATE project_reviews SET client_reviewed_at = ?, updated_at = ? WHERE project_id = ?",
+        (reviewed_at, now, brief["project_id"]),
+    )
+    review = conn.execute(
+        "SELECT client_reviewed_at FROM project_reviews WHERE project_id = ?",
+        (brief["project_id"],),
+    ).fetchone()
+    conn.commit()
+    return dict(review)
+
+
 @app.delete("/api/briefs/{brief_id}")
-def delete_brief(brief_id: str):
-    conn = get_db()
+def delete_brief(
+    brief_id: str,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    brief = conn.execute(
+        "SELECT b.id FROM briefs b JOIN projects p ON p.id = b.project_id "
+        "WHERE b.id = ? AND p.owner_id = ?",
+        (brief_id, user_id),
+    ).fetchone()
+    if not brief:
+        raise HTTPException(404, "Brief not found")
     conn.execute("DELETE FROM briefs WHERE id = ?", (brief_id,))
     conn.commit()
-    conn.close()
     return {"deleted": True}
 
 
 @app.patch("/api/projects/{project_id}/deliverables/{deliverable_id}")
-def toggle_deliverable(project_id: str, deliverable_id: str):
-    conn = get_db()
+def toggle_deliverable(
+    project_id: str,
+    deliverable_id: str,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    require_owned_project(conn, project_id, user_id)
     row = conn.execute("SELECT complete FROM deliverables WHERE id = ? AND project_id = ?", (deliverable_id, project_id)).fetchone()
     if not row:
-        conn.close()
         raise HTTPException(404, "Deliverable not found")
     complete = 0 if row["complete"] else 1
     conn.execute("UPDATE deliverables SET complete = ? WHERE id = ?", (complete, deliverable_id))
     conn.commit()
-    conn.close()
     return {"complete": bool(complete)}
 
 
 @app.patch("/api/projects/{project_id}/review")
-def update_project_review(project_id: str, payload: ReviewUpdate):
-    conn = get_db()
-    project = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not project:
-        conn.close()
-        raise HTTPException(404, "Project not found")
+def update_project_review(
+    project_id: str,
+    payload: ReviewUpdate,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    require_owned_project(conn, project_id, user_id)
     now = utcnow()
     conn.execute(
-        "INSERT OR IGNORE INTO project_reviews (project_id, updated_at) VALUES (?, ?)",
+        "INSERT INTO project_reviews (project_id, updated_at) VALUES (?, ?) ON CONFLICT(project_id) DO NOTHING",
         (project_id, now),
     )
     column = "client_reviewed_at" if payload.reviewer == "client" else "developer_reviewed_at"
@@ -743,12 +989,14 @@ def update_project_review(project_id: str, payload: ReviewUpdate):
         (project_id,),
     ).fetchone()
     conn.commit()
-    conn.close()
     return dict(review)
 
 
 @app.post("/api/import")
-async def import_file(file: UploadFile = File(...)):
+async def import_file(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user),
+):
     if file.size and file.size > 5 * 1024 * 1024:
         raise HTTPException(413, "File exceeds 5 MB")
     name = (file.filename or "").lower()
@@ -778,12 +1026,12 @@ async def import_file(file: UploadFile = File(...)):
 
 
 @app.get("/api/projects/{project_id}/pdf")
-def project_pdf(project_id: str):
-    conn = get_db()
-    project = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-    conn.close()
-    if not project:
-        raise HTTPException(404, "Project not found")
+def project_pdf(
+    project_id: str,
+    conn: DatabaseConnection = Depends(get_db),
+    user_id: str = Depends(get_current_user),
+):
+    project = require_owned_project(conn, project_id, user_id)
     brief = __import__("json").loads(project["brief"])
     buffer = io.BytesIO()
     pdf = canvas.Canvas(buffer, pagesize=letter)

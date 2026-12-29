@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { BrowserRouter, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { BrowserRouter, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import type { Session } from '@supabase/supabase-js'
 import {
   ArrowLeft, ArrowRight, Bookmark, Check, ChevronRight, Clipboard, Download,
   ExternalLink, FileText, FolderKanban, Home as HomeIcon, Menu,
   Mic, Plus, Search, Share2, Trash2, Upload, Volume2, X
 } from 'lucide-react'
+import { supabase, supabaseConfigError } from './supabase'
 import './App.css'
 
 const configuredApi = import.meta.env.VITE_API_URL?.trim().replace(/\/$/, '')
@@ -22,7 +24,7 @@ type Analysis = { overview: string; findings: Finding[]; vague_expressions: stri
 type Brief = Record<string, string | string[]>
 type ClarificationQuestion = { id: string; category: string; question: string; answer?: string | null; priority?: number }
 type SavedBrief = { id: string; project_id: string; title: string; content: Brief; share_id: string }
-type SharedBrief = SavedBrief & { review?: Project['review'] }
+type SharedBrief = { title: string; content: Brief; review: { client_reviewed_at: string | null } }
 function getErrorMessage(error: unknown, fallback = 'Request failed'): string {
   return error instanceof Error ? error.message : fallback
 }
@@ -53,16 +55,49 @@ type Project = {
   updated_at: string
 }
 
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${getApiBase()}${path}`, {
-    ...options,
-    headers: { 'Content-Type': 'application/json', ...options?.headers },
-  })
+async function requestHeaders(options: RequestInit | undefined, authenticated: boolean): Promise<Headers> {
+  const headers = new Headers(options?.headers)
+  if (authenticated) {
+    if (!supabase) throw new Error(supabaseConfigError || 'Supabase Auth is not configured.')
+    const { data, error } = await supabase.auth.getSession()
+    if (error) throw error
+    if (!data.session?.access_token) throw new Error('Sign in to continue.')
+    headers.set('Authorization', `Bearer ${data.session.access_token}`)
+  }
+  if (options?.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json')
+  }
+  return headers
+}
+
+async function fetchApi(path: string, options: RequestInit | undefined, authenticated: boolean): Promise<Response> {
+  const headers = await requestHeaders(options, authenticated)
+  const response = await fetch(`${getApiBase()}${path}`, { ...options, headers })
   if (!response.ok) {
     const body = await response.json().catch(() => ({ detail: 'Request failed' }))
     throw new Error(body.detail || 'Request failed')
   }
+  return response
+}
+
+async function api<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetchApi(path, options, true)
   return response.json()
+}
+
+async function publicApi<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await fetchApi(path, options, false)
+  return response.json()
+}
+
+async function downloadPdf(path: string, filename: string): Promise<void> {
+  const response = await fetchApi(path, undefined, true)
+  const objectUrl = URL.createObjectURL(await response.blob())
+  const link = document.createElement('a')
+  link.href = objectUrl
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
 function Logo() {
@@ -73,9 +108,19 @@ function Logo() {
   )
 }
 
-function Header() {
+function Header({ session, onSignOut }: { session: Session | null; onSignOut: () => Promise<void> }) {
   const [open, setOpen] = useState(false)
+  const [error, setError] = useState('')
+  const signOut = async () => {
+    try {
+      await onSignOut()
+      setError('')
+    } catch (err: unknown) {
+      setError(getErrorMessage(err))
+    }
+  }
   return (
+    <>
     <header className="topbar">
       <div className="nav-shell">
         <Logo />
@@ -87,9 +132,14 @@ function Header() {
           <NavLink to="/how-it-works" onClick={() => setOpen(false)}>How it works</NavLink>
           <NavLink to="/projects" onClick={() => setOpen(false)}>My projects</NavLink>
           <NavLink to="/briefs" onClick={() => setOpen(false)}><Bookmark size={15} /> Saved briefs</NavLink>
+          {session
+            ? <button className="auth-button" onClick={signOut}>Sign out</button>
+            : <NavLink to="/auth" onClick={() => setOpen(false)}>Sign in</NavLink>}
         </nav>
       </div>
     </header>
+    {error && <div className="auth-header-error">{error}</div>}
+    </>
   )
 }
 
@@ -211,9 +261,10 @@ function Home() {
     try {
       const form = new FormData()
       form.append('file', file)
-      const response = await fetch(`${getApiBase()}/api/import`, { method: 'POST', body: form })
-      if (!response.ok) throw new Error((await response.json()).detail || 'Could not read file')
-      const data = await response.json()
+      const data = await api<{ filename: string; text: string }>('/api/import', {
+        method: 'POST',
+        body: form,
+      })
       setText(data.text)
       setFileName(data.filename)
     } catch (err: unknown) {
@@ -385,6 +436,17 @@ function Workspace() {
     }
   }
 
+  const exportPdf = async () => {
+    try {
+      await downloadPdf(
+        `/api/projects/${id}/pdf`,
+        `${project.title.slice(0, 30).replace(/\s/g, '-') || 'brief'}.pdf`,
+      )
+    } catch (err: unknown) {
+      setError(getErrorMessage(err))
+    }
+  }
+
   return (
     <main className="workspace-main">
       <div className="workspace-top">
@@ -498,7 +560,7 @@ function Workspace() {
         <div className="section-heading"><div><span className="eyebrow">Generated brief</span><h2>Edit and finalize</h2></div>
           <div className="action-row">
             <button className="outline-button" onClick={saveBrief} disabled={saving}><Bookmark size={16} /> {saving ? 'Saving...' : 'Save brief'}</button>
-            <a className="outline-button" href={`${API}/api/projects/${id}/pdf`} target="_blank"><Download size={16} /> Export PDF</a>
+            <button className="outline-button" onClick={exportPdf}><Download size={16} /> Export PDF</button>
           </div>
         </div>
         <div className="brief-grid">
@@ -685,7 +747,16 @@ function Briefs() {
           <div><h3>{brief.title}</h3><p>{brief.content.overview}</p></div>
           <div className="card-actions">
             <NavLink className="icon-button" to={`/workspace/${brief.project_id}`} aria-label="Open brief"><ExternalLink size={16} /></NavLink>
-            <a className="icon-button" href={`${API}/api/projects/${brief.project_id}/pdf`} target="_blank" aria-label="Export PDF"><Download size={16} /></a>
+            <button className="icon-button" onClick={async () => {
+              try {
+                await downloadPdf(
+                  `/api/projects/${brief.project_id}/pdf`,
+                  `${brief.title.slice(0, 30).replace(/\s/g, '-') || 'brief'}.pdf`,
+                )
+              } catch (err: unknown) {
+                setError(getErrorMessage(err))
+              }
+            }} aria-label="Export PDF"><Download size={16} /></button>
             <button className="icon-button" aria-label="Copy share link" onClick={async () => { await navigator.clipboard.writeText(`${location.origin}/share/${brief.share_id}`) }}><Share2 size={16} /></button>
             <button className="icon-button danger" aria-label="Delete brief" onClick={async () => { if (confirm('Delete this brief?')) { await api(`/api/briefs/${brief.id}`, { method: 'DELETE' }); load() } }}><Trash2 size={16} /></button>
           </div>
@@ -713,7 +784,7 @@ function SharePage() {
   const [error, setError] = useState('')
   useEffect(() => {
     let cancelled = false
-    api<SharedBrief>(`/api/share/${shareId ?? ''}`)
+    publicApi<SharedBrief>(`/api/share/${shareId ?? ''}`)
       .then((data) => { if (!cancelled) setBrief(data) })
       .catch(() => { if (!cancelled) setBrief(null) })
     return () => { cancelled = true }
@@ -721,9 +792,9 @@ function SharePage() {
   if (!brief) return <main className="page-main"><EmptyState title="Brief unavailable" copy="This share link may be invalid or the brief may have been deleted." action="Go to BriefReady" to="/" /></main>
   const markClientReview = async () => {
     try {
-      const review = await api<Project['review']>(`/api/projects/${brief.project_id}/review`, {
+      const review = await publicApi<SharedBrief['review']>(`/api/share/${shareId ?? ''}/review`, {
         method: 'PATCH',
-        body: JSON.stringify({ reviewer: 'client', reviewed: !brief.review?.client_reviewed_at }),
+        body: JSON.stringify({ reviewed: !brief.review?.client_reviewed_at }),
       })
       setBrief({ ...brief, review })
       setError('')
@@ -742,16 +813,169 @@ function EmptyState({ title, copy, action, to }: { title: string; copy: string; 
   return <section className="empty-state"><div><FolderKanban size={24} /></div><h2>{title}</h2><p>{copy}</p><NavLink className="primary-button" to={to}><Plus size={16} /> {action}</NavLink></section>
 }
 
+function RequireAuth({
+  session,
+  loading,
+  children,
+}: {
+  session: Session | null
+  loading: boolean
+  children: React.ReactNode
+}) {
+  const location = useLocation()
+  if (loading) return <main className="page-main"><div className="loading-card">Checking your session...</div></main>
+  if (!session) return <Navigate to="/auth" state={{ from: location }} replace />
+  return <>{children}</>
+}
+
+function AuthPage({
+  session,
+  loading,
+  initializationError,
+}: {
+  session: Session | null
+  loading: boolean
+  initializationError: string
+}) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const [mode, setMode] = useState<'signin' | 'signup'>('signin')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (!session) return
+    const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname
+    navigate(from?.startsWith('/') && from !== '/auth' ? from : '/', { replace: true })
+  }, [location.state, navigate, session])
+
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!supabase) {
+      setError(supabaseConfigError || 'Supabase Auth is not configured.')
+      return
+    }
+    setSubmitting(true)
+    setError('')
+    setMessage('')
+    try {
+      if (mode === 'signup') {
+        const { data, error: authError } = await supabase.auth.signUp({ email, password })
+        if (authError) throw authError
+        if (!data.session) {
+          setMessage('Check your email to confirm your account, then sign in.')
+        } else {
+          const from = (location.state as { from?: { pathname?: string } } | null)?.from?.pathname
+          navigate(from?.startsWith('/') && from !== '/auth' ? from : '/', { replace: true })
+        }
+      } else {
+        const { error: authError } = await supabase.auth.signInWithPassword({ email, password })
+        if (authError) throw authError
+      }
+    } catch (authError: unknown) {
+      setError(getErrorMessage(authError, 'Authentication failed.'))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  if (loading) return <main className="page-main"><div className="loading-card">Checking your session...</div></main>
+  return (
+    <main className="page-main narrow auth-main">
+      <section className="auth-card">
+        <span className="eyebrow">BriefReady account</span>
+        <h1>{mode === 'signin' ? 'Welcome back' : 'Create your account'}</h1>
+        <p className="muted">Sign in to keep your projects and briefs private.</p>
+        {(supabaseConfigError || initializationError) && (
+          <div className="error-banner">{supabaseConfigError || initializationError}</div>
+        )}
+        {error && <div className="error-banner">{error}</div>}
+        {message && <div className="auth-success">{message}</div>}
+        <form className="auth-form" onSubmit={submit}>
+          <label>Email
+            <input type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} />
+          </label>
+          <label>Password
+            <input
+              type="password"
+              autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+              minLength={6}
+              required
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </label>
+          <button className="primary-button" type="submit" disabled={submitting || !supabase}>
+            {submitting ? 'Please wait...' : mode === 'signin' ? 'Sign in' : 'Sign up'}
+          </button>
+        </form>
+        <p className="auth-switch">
+          {mode === 'signin' ? 'New to BriefReady?' : 'Already have an account?'}{' '}
+          <button type="button" onClick={() => {
+            setMode(mode === 'signin' ? 'signup' : 'signin')
+            setError('')
+            setMessage('')
+          }}>
+            {mode === 'signin' ? 'Create account' : 'Sign in'}
+          </button>
+        </p>
+      </section>
+    </main>
+  )
+}
+
 function App() {
+  const [session, setSession] = useState<Session | null>(null)
+  const [authLoading, setAuthLoading] = useState(Boolean(supabase))
+  const [authError, setAuthError] = useState('')
+
+  useEffect(() => {
+    if (!supabase) return
+    let active = true
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (active) {
+        setSession(nextSession)
+        setAuthError('')
+        setAuthLoading(false)
+      }
+    })
+    supabase.auth.getSession()
+      .then(({ data, error }) => {
+        if (!active) return
+        if (error) setAuthError(error.message)
+        else setSession(data.session)
+        setAuthLoading(false)
+      })
+      .catch((error: unknown) => {
+        if (!active) return
+        setAuthError(getErrorMessage(error, 'Could not load your sign-in session.'))
+        setAuthLoading(false)
+      })
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  const signOut = async () => {
+    if (!supabase) throw new Error(supabaseConfigError || 'Supabase Auth is not configured.')
+    const { error } = await supabase.auth.signOut()
+    if (error) throw error
+  }
+
   return (
     <BrowserRouter>
-      <div className="app-shell"><Wave /><Header />
+      <div className="app-shell"><Wave /><Header session={session} onSignOut={signOut} />
         <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/workspace/:id" element={<Workspace />} />
-          <Route path="/projects" element={<Projects />} />
-          <Route path="/briefs" element={<Briefs />} />
-          <Route path="/how-it-works" element={<HowItWorks />} />
+          <Route path="/auth" element={<AuthPage session={session} loading={authLoading} initializationError={authError} />} />
+          <Route path="/" element={<RequireAuth session={session} loading={authLoading}><Home /></RequireAuth>} />
+          <Route path="/workspace/:id" element={<RequireAuth session={session} loading={authLoading}><Workspace /></RequireAuth>} />
+          <Route path="/projects" element={<RequireAuth session={session} loading={authLoading}><Projects /></RequireAuth>} />
+          <Route path="/briefs" element={<RequireAuth session={session} loading={authLoading}><Briefs /></RequireAuth>} />
+          <Route path="/how-it-works" element={<RequireAuth session={session} loading={authLoading}><HowItWorks /></RequireAuth>} />
           <Route path="/share/:shareId" element={<SharePage />} />
         </Routes>
       </div>

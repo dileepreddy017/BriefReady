@@ -26,7 +26,7 @@ npm.cmd install
 npm.cmd run dev
 ```
 
-The frontend runs at `http://localhost:5173`.
+The frontend runs at `http://localhost:5173`. Copy the root `.env.example` to `.env` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` from Supabase.
 
 ### Backend
 
@@ -39,14 +39,16 @@ The API runs at `http://127.0.0.1:8000`. API documentation is available at `/doc
 
 ## Gemini configuration
 
-Copy `backend/.env.example` to `backend/.env`, then set the key locally:
+Copy `backend/.env.example` to `backend/.env`, then set the key and Supabase project settings locally:
 
 ```env
 GEMINI_API_KEY=your_key_here
 GEMINI_MODEL=gemini-flash-latest
+SUPABASE_URL=https://your-project.supabase.co
+SUPABASE_PUBLISHABLE_KEY=your-publishable-key
 ```
 
-Keep the key in the backend environment only. Never paste it into frontend code or commit it.
+Use the same Supabase project URL and publishable key in the frontend `VITE_` variables. Publishable/anon keys are designed for client use; never use a service-role key in the frontend or commit credentials. Email confirmation behavior is controlled in Supabase Auth settings.
 
 ## Tests
 
@@ -55,6 +57,40 @@ py -3.12 -m pip install pytest httpx
 py -3.12 -m pytest backend/test_app.py -q
 npm.cmd run build
 ```
+
+The PostgreSQL integration tests require a separate disposable PostgreSQL database. They refuse to run without both variables below, reject production-looking targets, and reject a target identical to `DATABASE_URL`:
+
+```powershell
+$env:TEST_DATABASE_URL = "your disposable PostgreSQL connection string"
+$env:BRIEFREADY_TEST_DATABASE_CONFIRMATION = "I_CONFIRM_THIS_DATABASE_IS_DISPOSABLE"
+py -3.12 -m pytest backend/test_postgres.py -q
+```
+
+## PostgreSQL schema
+
+Set `DATABASE_URL` to the Supabase PostgreSQL connection string to use PostgreSQL. When it is absent, the backend continues to use SQLite at `DB_PATH` (or `backend/briefready.db` by default), including the existing Render persistent-disk configuration. Apply pending PostgreSQL schema migrations before starting the authenticated backend:
+
+```powershell
+py -3.12 -m backend.migrate_postgres
+```
+
+Migration 002 adds `projects.owner_id`. Existing projects are preserved with a null owner and are deliberately not visible to signed-in users until an administrator assigns them to the correct Supabase user ID. Do not assign all legacy projects to the first user automatically.
+
+Run a read-only preflight first. It reports row counts for all six tables, duplicate IDs, existing target records, and unresolved foreign keys. It does not apply schema migrations or write to either database:
+
+```powershell
+$env:DATABASE_URL = "your PostgreSQL destination connection string"
+py -3.12 -m backend.migrate_sqlite_to_postgres --dry-run
+```
+
+Copy the SQLite data into PostgreSQL from the repository root after reviewing the preflight. The migration command applies the versioned schema and copies all six tables in a transaction. It leaves the SQLite source untouched and fails on duplicate target records rather than overwriting them:
+
+```powershell
+$env:DATABASE_URL = "your Supabase PostgreSQL connection string"
+py -3.12 -m backend.migrate_sqlite_to_postgres
+```
+
+Use `--source` if the SQLite file is not at `DB_PATH`. To create only an empty PostgreSQL schema, run `py -3.12 -m backend.migrate_postgres`. The PostgreSQL test command and its required disposable-database confirmation are listed in the Tests section above.
 
 ## Deployment
 
@@ -74,7 +110,11 @@ npm.cmd run build
 2. Set the project root to `briefready-app` if the repository contains it as a subdirectory.
 3. Use `npm run build` as the build command and `dist` as the output directory.
 4. Set `VITE_API_URL` to the public Render backend URL, such as `https://briefready-api.onrender.com`.
+5. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` to the same Supabase project used by the backend.
+6. Add the Vercel site URL to Supabase Auth's allowed redirect URLs and configure the desired email-confirmation behavior.
 
-Production builds require `VITE_API_URL`; otherwise API operations fail with a clear configuration error. For local development, the frontend continues to default to `http://127.0.0.1:8000`.
+Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the Render backend environment as well. The backend verifies asymmetric Supabase JWTs from the project JWKS; for legacy HS256 projects it verifies tokens through Supabase Auth's `/auth/v1/user` endpoint. Do not configure a JWT signing secret or service-role key in the frontend.
+
+Production builds require `VITE_API_URL` and the Supabase frontend variables; missing Auth configuration is shown on the sign-in page. For local development, the API continues to default to `http://127.0.0.1:8000`.
 
 SQLite is kept in a persistent Render disk. It remains a single-instance data store and is not a horizontally scaled database solution.
