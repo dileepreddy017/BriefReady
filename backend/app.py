@@ -855,15 +855,15 @@ Return the required JSON fields only."""
 
 def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
     if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
-        raise ValueError("Groq response is missing the findings list")
+        raise ValueError("OpenRouter response is missing the findings list")
     supplied_findings = data["findings"]
     by_category = {}
     for item in supplied_findings:
         if not isinstance(item, dict):
-            raise ValueError("Groq response contains an invalid finding")
+            raise ValueError("OpenRouter response contains an invalid finding")
         category = item.get("category")
         if category not in CATEGORIES or category in by_category:
-            raise ValueError("Groq response contains invalid categories")
+            raise ValueError("OpenRouter response contains invalid categories")
         status = item.get("status")
         evidence = item.get("evidence")
         explanation = item.get("explanation")
@@ -872,10 +872,10 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
             or not isinstance(evidence, str)
             or not isinstance(explanation, str)
         ):
-            raise ValueError("Groq response contains an invalid finding")
+            raise ValueError("OpenRouter response contains an invalid finding")
         evidence = evidence.strip()
         if evidence and evidence.casefold() not in source.casefold():
-            raise ValueError("Groq response contains evidence absent from the source")
+            raise ValueError("OpenRouter response contains evidence absent from the source")
         if category == "Project Constraints" and evidence and not re.search(
             r"\bbudget\b|"
             r"(?:₹|[$€£]|\bINR\b|\bRs\.?)\s?\d|"
@@ -891,7 +891,7 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
         if category == "Project Expectations" and EXPECTATION_NEGATION.search(evidence):
             status = "MISSING"
         if status == "CONFIRMED" and not evidence:
-            raise ValueError("Groq marked a category confirmed without evidence")
+            raise ValueError("OpenRouter marked a category confirmed without evidence")
         by_category[category] = CategoryFinding(
             category=category,
             status=status,
@@ -899,7 +899,7 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
             explanation=explanation,
         )
     if set(by_category) != set(CATEGORIES):
-        raise ValueError("Groq response does not contain all six categories")
+        raise ValueError("OpenRouter response does not contain all six categories")
 
     vague_expressions = data.get("vague_expressions")
     questions_data = data.get("questions")
@@ -910,12 +910,12 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
         or not isinstance(questions_data, list)
         or not isinstance(overview, str)
     ):
-        raise ValueError("Groq response contains invalid analysis fields")
+        raise ValueError("OpenRouter response contains invalid analysis fields")
 
     question_map = {}
     for item in questions_data:
         if not isinstance(item, dict):
-            raise ValueError("Groq response contains an invalid question")
+            raise ValueError("OpenRouter response contains an invalid question")
         category = item.get("category")
         question = item.get("question")
         priority = item.get("priority")
@@ -926,7 +926,7 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
             or not isinstance(priority, int)
             or isinstance(priority, bool)
         ):
-            raise ValueError("Groq response contains an invalid question")
+            raise ValueError("OpenRouter response contains an invalid question")
         if category not in question_map:
             question_map[category] = ClarificationQuestion(
                 category=category,
@@ -958,9 +958,9 @@ def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
     )
 
 
-def try_groq(raw: str):
+def try_openrouter(raw: str):
     if not is_ai_configured():
-        return None, "Groq API key is not configured"
+        return None, "OpenRouter API key is not configured"
     source = raw[:12000]
     started = time.perf_counter()
     try:
@@ -972,7 +972,7 @@ def try_groq(raw: str):
         )
     except AIProviderError as exc:
         error_details = {
-            "ai_provider": "groq",
+            "ai_provider": "openrouter",
             "ai_http_status": exc.status_code,
             "ai_error_category": exc.error_category,
             "ai_provider_error_type": exc.provider_error_type,
@@ -983,7 +983,7 @@ def try_groq(raw: str):
             "ai_request_failed %s",
             json.dumps(error_details, separators=(",", ":"), ensure_ascii=True),
             extra={
-                "ai_provider": "groq",
+                "ai_provider": "openrouter",
                 "ai_request_duration_ms": round(
                     (time.perf_counter() - started) * 1000,
                     2,
@@ -1001,7 +1001,7 @@ def try_groq(raw: str):
     logger.info(
         "ai_request_completed",
         extra={
-            "ai_provider": "groq",
+            "ai_provider": "openrouter",
             "ai_request_duration_ms": round(
                 (time.perf_counter() - started) * 1000,
                 2,
@@ -1016,11 +1016,11 @@ def try_groq(raw: str):
         logger.warning(
             "ai_response_validation_failed",
             extra={
-                "ai_provider": "groq",
+                "ai_provider": "openrouter",
                 "ai_error_type": type(exc).__name__,
             },
         )
-        return None, "Groq returned invalid structured output"
+        return None, "OpenRouter returned invalid structured output"
     return analysis, "connected"
 
 
@@ -1048,7 +1048,7 @@ def analyse(
     conn: DatabaseConnection = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    ai_result, ai_status = try_groq(request.raw_request)
+    ai_result, ai_status = try_openrouter(request.raw_request)
     analysis = ai_result or classify_categories(request.raw_request)
     analysis.ai_status = ai_status
     title = request.title or "Untitled Project"
@@ -1286,7 +1286,7 @@ def submit_answers(
         for row in answered_rows
     )
     combined = f"{project['raw_request']}\n\nClarification responses:\n{answer_text}"
-    ai_result, ai_status = try_groq(combined)
+    ai_result, ai_status = try_openrouter(combined)
     analysis = ai_result or classify_categories(project["raw_request"], answers_by_category)
     analysis.ai_status = ai_status
     brief = create_brief(combined, analysis, project["title"])

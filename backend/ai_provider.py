@@ -8,9 +8,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
-DEFAULT_GROQ_TIMEOUT_SECONDS = 15
+OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_OPENROUTER_MODEL = "openai/gpt-oss-20b"
+DEFAULT_OPENROUTER_TIMEOUT_SECONDS = 15
 
 
 class AIProviderError(Exception):
@@ -43,7 +43,7 @@ def _sanitize_provider_value(
         if private_value:
             value = value.replace(private_value, "[redacted]")
     value = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", value)
-    value = re.sub(r"(?i)\bgsk_[a-z0-9_-]+", "[redacted]", value)
+    value = re.sub(r"(?i)\bsk-or-v1-[a-z0-9]+", "[redacted]", value)
     value = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
     return " ".join(value.split())[:limit] or None
 
@@ -116,29 +116,29 @@ def _http_error(
     )
     if error.code == 401:
         category = "authentication"
-        message = "Groq rejected the API key"
+        message = "OpenRouter rejected the API key"
     elif error.code == 403:
         category = "permission"
-        message = "Groq API key lacks permission for this request"
+        message = "OpenRouter API key lacks permission for this request"
     elif error.code == 429:
         category = "rate_limit"
-        message = "Groq rate limit reached"
+        message = "OpenRouter rate limit reached"
     elif _is_unsupported_model(
         error.code,
         provider_error_code,
         provider_error_message,
     ):
         category = "unsupported_model"
-        message = "Groq model is unavailable or unsupported"
+        message = "OpenRouter model is unavailable or unsupported"
     elif error.code in (400, 422):
         category = "malformed_request"
-        message = "Groq rejected a malformed request"
+        message = "OpenRouter rejected a malformed request"
     elif 500 <= error.code <= 599:
         category = "service_unavailable"
-        message = "Groq service is temporarily unavailable"
+        message = "OpenRouter service is temporarily unavailable"
     else:
         category = "api_error"
-        message = f"Groq API request failed (HTTP {error.code})"
+        message = f"OpenRouter API request failed (HTTP {error.code})"
     return AIProviderError(
         message,
         status_code=error.code,
@@ -150,26 +150,26 @@ def _http_error(
 
 
 def is_configured() -> bool:
-    return bool(os.getenv("GROQ_API_KEY", "").strip())
+    return bool(os.getenv("OPENROUTER_API_KEY", "").strip())
 
 
 def get_model() -> str:
-    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip()
+    model = os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
     if not model:
-        raise AIProviderError("Groq model is not configured")
+        raise AIProviderError("OpenRouter model is not configured")
     return model
 
 
 def _get_timeout() -> float:
     try:
         timeout = float(os.getenv(
-            "GROQ_TIMEOUT_SECONDS",
-            str(DEFAULT_GROQ_TIMEOUT_SECONDS),
+            "OPENROUTER_TIMEOUT_SECONDS",
+            str(DEFAULT_OPENROUTER_TIMEOUT_SECONDS),
         ))
     except ValueError as exc:
-        raise AIProviderError("Groq timeout configuration is invalid") from exc
+        raise AIProviderError("OpenRouter timeout configuration is invalid") from exc
     if not math.isfinite(timeout) or timeout <= 0 or timeout > 120:
-        raise AIProviderError("Groq timeout configuration is invalid")
+        raise AIProviderError("OpenRouter timeout configuration is invalid")
     return timeout
 
 
@@ -197,9 +197,9 @@ def _response_content(response_body: bytes) -> str:
         IndexError,
         TypeError,
     ) as exc:
-        raise AIProviderError("Groq returned an invalid API response") from exc
+        raise AIProviderError("OpenRouter returned an invalid API response") from exc
     if not isinstance(content, str) or not content.strip():
-        raise AIProviderError("Groq returned an empty response")
+        raise AIProviderError("OpenRouter returned an empty response")
     return content
 
 
@@ -209,9 +209,9 @@ def generate_json_completion(
     schema_name: str,
     schema: dict[str, Any],
 ) -> str:
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
     if not api_key:
-        raise AIProviderError("Groq API key is not configured")
+        raise AIProviderError("OpenRouter API key is not configured")
     model = get_model()
     timeout = _get_timeout()
     payload = json.dumps({
@@ -230,7 +230,7 @@ def generate_json_completion(
         },
     }).encode("utf-8")
     request = Request(
-        GROQ_API_URL,
+        OPENROUTER_API_URL,
         data=payload,
         headers={
             "Authorization": f"Bearer {api_key}",
@@ -254,12 +254,12 @@ def generate_json_completion(
                 (system_prompt, user_prompt),
             ) from exc
         except TimeoutError as exc:
-            raise AIProviderError("Groq request timed out") from exc
+            raise AIProviderError("OpenRouter request timed out") from exc
         except URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise AIProviderError("Groq request timed out") from exc
-            raise AIProviderError("Groq service is unreachable") from exc
+                raise AIProviderError("OpenRouter request timed out") from exc
+            raise AIProviderError("OpenRouter service is unreachable") from exc
         except OSError as exc:
-            raise AIProviderError("Groq service is unreachable") from exc
+            raise AIProviderError("OpenRouter service is unreachable") from exc
 
-    raise AIProviderError("Groq request failed")
+    raise AIProviderError("OpenRouter request failed")
