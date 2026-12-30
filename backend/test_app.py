@@ -16,7 +16,7 @@ from backend.app import app
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 client = TestClient(app)
-real_try_groq = backend_app.try_groq
+real_try_openrouter = backend_app.try_openrouter
 TEST_USER_ID = "11111111-1111-4111-8111-111111111111"
 
 
@@ -24,7 +24,7 @@ TEST_USER_ID = "11111111-1111-4111-8111-111111111111"
 def isolate_database(tmp_path, monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr(backend_app, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(backend_app, "try_groq", lambda _: (None, "test fallback"))
+    monkeypatch.setattr(backend_app, "try_openrouter", lambda _: (None, "test fallback"))
     monkeypatch.setitem(
         app.dependency_overrides,
         backend_app.get_current_user,
@@ -237,7 +237,7 @@ def test_project_and_brief_data_are_scoped_to_the_owner(monkeypatch):
     assert client.get(f"/api/projects/{project_id}").status_code == 200
 
 
-def test_groq_response_is_validated(monkeypatch):
+def test_openrouter_response_is_validated(monkeypatch):
     findings = [
         {
             "category": category,
@@ -263,15 +263,15 @@ def test_groq_response_is_validated(monkeypatch):
         ]
         return json.dumps(payload)
 
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openai/gpt-oss-20b")
     monkeypatch.setattr(
         backend_app,
         "generate_json_completion",
         fake_completion,
     )
-    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
-    analysis, status = backend_app.try_groq("Build a project.")
+    monkeypatch.setattr(backend_app, "try_openrouter", real_try_openrouter)
+    analysis, status = backend_app.try_openrouter("Build a project.")
 
     assert status == "connected"
     assert analysis is not None
@@ -279,7 +279,7 @@ def test_groq_response_is_validated(monkeypatch):
     assert len(analysis.findings) == len(backend_app.CATEGORIES)
 
 
-def test_groq_validation_rejects_product_as_constraint_and_honours_negation():
+def test_openrouter_validation_rejects_product_as_constraint_and_honours_negation():
     source = (
         "The objective is an online food-ordering platform. "
         "Measurable success criteria are missing."
@@ -395,15 +395,16 @@ def _api_response(content):
     )()
 
 
-def test_groq_provider_sends_strict_json_schema_with_configured_model(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
-    monkeypatch.setenv("GROQ_TIMEOUT_SECONDS", "12")
+def test_openrouter_provider_sends_strict_json_schema_with_configured_model(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("OPENROUTER_TIMEOUT_SECONDS", "12")
     received = {}
 
     def fake_urlopen(request, timeout):
         received["url"] = request.full_url
         received["authorization"] = request.get_header("Authorization")
+        received["content_type"] = request.get_header("Content-type")
         received["payload"] = json.loads(request.data)
         received["timeout"] = timeout
         return _api_response('{"result": "ok"}')
@@ -417,8 +418,9 @@ def test_groq_provider_sends_strict_json_schema_with_configured_model(monkeypatc
     )
 
     assert content == '{"result": "ok"}'
-    assert received["url"] == ai_provider.GROQ_API_URL
-    assert received["authorization"] == "Bearer test-groq-key"
+    assert received["url"] == ai_provider.OPENROUTER_API_URL
+    assert received["authorization"] == "Bearer test-openrouter-key"
+    assert received["content_type"] == "application/json"
     assert received["payload"]["model"] == "openai/gpt-oss-20b"
     assert received["payload"]["response_format"]["json_schema"]["strict"] is True
     assert received["payload"]["response_format"]["json_schema"]["schema"] == {
@@ -427,8 +429,8 @@ def test_groq_provider_sends_strict_json_schema_with_configured_model(monkeypatc
     assert received["timeout"] == 12
 
 
-def test_groq_provider_retries_a_rate_limit_once(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+def test_openrouter_provider_retries_a_rate_limit_once(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     headers = Message()
     headers["Retry-After"] = "0"
     attempts = []
@@ -448,8 +450,8 @@ def test_groq_provider_retries_a_rate_limit_once(monkeypatch):
     assert len(attempts) == 2
 
 
-def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+def test_openrouter_provider_failure_is_sanitized_and_not_retried(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     attempts = []
 
     def fake_urlopen(request, timeout):
@@ -458,7 +460,7 @@ def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
             "error": {
                 "type": "authentication_error",
                 "code": "invalid_api_key",
-                "message": "Invalid key: test-groq-key",
+                "message": "Invalid key: test-openrouter-key",
             },
         }).encode("utf-8")
         raise HTTPError(
@@ -470,18 +472,18 @@ def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
         )
 
     monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
-    with pytest.raises(ai_provider.AIProviderError, match="Groq rejected the API key") as error:
+    with pytest.raises(ai_provider.AIProviderError, match="OpenRouter rejected the API key") as error:
         ai_provider.generate_json_completion(
             "system", "user", "schema", {"type": "object"}
         )
 
     assert len(attempts) == 1
-    assert "test-groq-key" not in str(error.value)
+    assert "test-openrouter-key" not in str(error.value)
     assert error.value.status_code == 401
     assert error.value.error_category == "authentication"
     assert error.value.provider_error_type == "authentication_error"
     assert error.value.provider_error_code == "invalid_api_key"
-    assert "test-groq-key" not in error.value.provider_error_message
+    assert "test-openrouter-key" not in error.value.provider_error_message
 
 
 @pytest.mark.parametrize(
@@ -491,42 +493,42 @@ def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
             403,
             {"type": "permission_error", "code": "access_denied"},
             "permission",
-            "Groq API key lacks permission for this request",
+            "OpenRouter API key lacks permission for this request",
         ),
         (
             429,
             {"type": "rate_limit_error", "code": "rate_limit_exceeded"},
             "rate_limit",
-            "Groq rate limit reached",
+            "OpenRouter rate limit reached",
         ),
         (
             400,
             {"type": "invalid_request_error", "code": "model_not_found"},
             "unsupported_model",
-            "Groq model is unavailable or unsupported",
+            "OpenRouter model is unavailable or unsupported",
         ),
         (
             400,
             {"type": "invalid_request_error", "code": "invalid_schema"},
             "malformed_request",
-            "Groq rejected a malformed request",
+            "OpenRouter rejected a malformed request",
         ),
         (
             503,
             {"type": "server_error", "code": "overloaded"},
             "service_unavailable",
-            "Groq service is temporarily unavailable",
+            "OpenRouter service is temporarily unavailable",
         ),
     ],
 )
-def test_groq_provider_classifies_http_errors(
+def test_openrouter_provider_classifies_http_errors(
     monkeypatch,
     status_code,
     provider_error,
     category,
     message,
 ):
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
 
     def fake_urlopen(request, timeout):
         body = json.dumps({"error": provider_error}).encode("utf-8")
@@ -550,13 +552,13 @@ def test_groq_provider_classifies_http_errors(
     assert error.value.provider_error_code == provider_error["code"]
 
 
-def test_groq_failure_logs_sanitized_provider_details(
+def test_openrouter_failure_logs_sanitized_provider_details(
     monkeypatch,
     caplog,
 ):
     client_text = "Private restaurant client note"
-    api_key = "test-groq-key"
-    monkeypatch.setenv("GROQ_API_KEY", api_key)
+    api_key = "test-openrouter-key"
+    monkeypatch.setenv("OPENROUTER_API_KEY", api_key)
 
     def fake_urlopen(request, timeout):
         body = json.dumps({
@@ -578,13 +580,13 @@ def test_groq_failure_logs_sanitized_provider_details(
         )
 
     monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
-    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
+    monkeypatch.setattr(backend_app, "try_openrouter", real_try_openrouter)
     caplog.set_level(logging.WARNING, logger="briefready")
 
-    analysis, status = backend_app.try_groq(client_text)
+    analysis, status = backend_app.try_openrouter(client_text)
 
     assert analysis is None
-    assert status == "Groq rejected a malformed request"
+    assert status == "OpenRouter rejected a malformed request"
     assert client_text not in caplog.text
     assert api_key not in caplog.text
     request_log = next(
@@ -598,24 +600,24 @@ def test_groq_failure_logs_sanitized_provider_details(
     assert "[redacted]" in request_log.ai_provider_error_message
 
 
-def test_groq_malformed_analysis_falls_back_without_logging_client_text(
+def test_openrouter_malformed_analysis_falls_back_without_logging_client_text(
     monkeypatch,
     caplog,
 ):
     client_text = "Private restaurant client note: invalid model output."
-    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
     monkeypatch.setattr(
         backend_app,
         "generate_json_completion",
         lambda *args: "{malformed",
     )
-    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
+    monkeypatch.setattr(backend_app, "try_openrouter", real_try_openrouter)
     caplog.set_level(logging.INFO, logger="briefready")
 
-    analysis, status = backend_app.try_groq(client_text)
+    analysis, status = backend_app.try_openrouter(client_text)
 
     assert analysis is None
-    assert status == "Groq returned invalid structured output"
+    assert status == "OpenRouter returned invalid structured output"
     assert "ai_request_completed" in caplog.text
     assert "ai_response_validation_failed" in caplog.text
     assert client_text not in caplog.text
@@ -623,7 +625,7 @@ def test_groq_malformed_analysis_falls_back_without_logging_client_text(
         record for record in caplog.records
         if record.message == "ai_request_completed"
     )
-    assert request_log.ai_provider == "groq"
+    assert request_log.ai_provider == "openrouter"
     assert request_log.ai_request_duration_ms >= 0
 
 
@@ -636,7 +638,7 @@ def test_analysis_returns_complete_workspace_after_one_ai_request(monkeypatch):
         calls.append(text)
         return analysis, "connected"
 
-    monkeypatch.setattr(backend_app, "try_groq", fake_ai_request)
+    monkeypatch.setattr(backend_app, "try_openrouter", fake_ai_request)
     response = client.post("/api/analyse", json={
         "title": "Restaurant Orders",
         "raw_request": raw_request,
@@ -777,3 +779,65 @@ def test_review_deliverables_and_unclear_follow_up_persist():
     assert review.status_code == 200
     refreshed = client.get(f"/api/projects/{project_id}").json()
     assert refreshed["review"]["developer_reviewed_at"]
+
+
+def test_openrouter_configuration_requires_key_and_uses_model_defaults(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_MODEL", raising=False)
+    assert ai_provider.is_configured() is False
+    assert ai_provider.get_model() == ai_provider.DEFAULT_OPENROUTER_MODEL
+    with pytest.raises(ai_provider.AIProviderError, match="OpenRouter API key is not configured"):
+        ai_provider.generate_json_completion("system", "user", "schema", {"type": "object"})
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+    monkeypatch.setenv("OPENROUTER_MODEL", "provider/test-model")
+    assert ai_provider.is_configured() is True
+    assert ai_provider.get_model() == "provider/test-model"
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (TimeoutError(), "OpenRouter request timed out"),
+        (OSError("connection reset"), "OpenRouter service is unreachable"),
+    ],
+)
+def test_openrouter_provider_handles_timeout_and_network_failures(
+    monkeypatch,
+    failure,
+    message,
+):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+    def fail_urlopen(request, timeout):
+        raise failure
+
+    monkeypatch.setattr(ai_provider, "urlopen", fail_urlopen)
+    with pytest.raises(ai_provider.AIProviderError, match=message):
+        ai_provider.generate_json_completion(
+            "system", "user", "schema", {"type": "object"}
+        )
+
+
+def test_openrouter_provider_falls_back_when_api_fails(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter-key")
+
+    def fail_urlopen(request, timeout):
+        body = json.dumps({"error": {"message": "provider is unavailable"}}).encode()
+        raise HTTPError(
+            request.full_url, 502, "bad gateway", Message(), io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(ai_provider, "urlopen", fail_urlopen)
+    monkeypatch.setattr(backend_app, "try_openrouter", real_try_openrouter)
+    analysis, status = backend_app.try_openrouter("Build a project.")
+
+    assert analysis is None
+    assert status == "OpenRouter service is temporarily unavailable"
+    response = client.post("/api/analyse", json={
+        "title": "Fallback project",
+        "raw_request": "Build a project.",
+    })
+    assert response.status_code == 200
+    assert response.json()["analysis"]["ai_status"] == status
+    assert response.json()["analysis"]["findings"]
