@@ -42,14 +42,14 @@ The API runs at `http://127.0.0.1:8000`. API documentation is available at `/doc
 Copy `backend/.env.example` to `backend/.env`, then set the key and Supabase project settings locally:
 
 ```env
-GROQ_API_KEY=your_key_here
-GROQ_MODEL=openai/gpt-oss-20b
-GROQ_TIMEOUT_SECONDS=15
+OPENROUTER_API_KEY=your_key_here
+OPENROUTER_MODEL=openai/gpt-oss-20b
+OPENROUTER_TIMEOUT_SECONDS=15
 SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_PUBLISHABLE_KEY=your-publishable-key
 ```
 
-`GROQ_API_KEY` is required for AI-generated analysis. `GROQ_MODEL` defaults to `openai/gpt-oss-20b`; `GROQ_TIMEOUT_SECONDS` defaults to 15 and may be adjusted to fit the backend platform's request limit. Groq's JSON Schema response mode is used to validate the six-category analysis. Without a key, BriefReady continues to use its local fallback classifier.
+`OPENROUTER_API_KEY` is required for AI-generated analysis. `OPENROUTER_MODEL` defaults to `openai/gpt-oss-20b`; `OPENROUTER_TIMEOUT_SECONDS` defaults to 15 and may be adjusted to fit the backend platform's request limit. OpenRouter's JSON Schema response mode is used to validate the six-category analysis. Without a key, BriefReady continues to use its local fallback classifier.
 
 Use the same Supabase project URL and publishable key in the frontend `VITE_` variables. Publishable/anon keys are designed for client use; never use a service-role key in the frontend or commit credentials.
 
@@ -103,7 +103,7 @@ Use `--source` if the SQLite file is not at `DB_PATH`. To create only an empty P
 
 1. Push the project to a Git repository.
 2. In Render, create a Blueprint from the root-level `render.yaml`.
-3. Set `GROQ_API_KEY` in the Render environment for Groq-enabled analysis. `GROQ_MODEL` defaults to `openai/gpt-oss-20b`; `GROQ_TIMEOUT_SECONDS` defaults to 15.
+3. Set `OPENROUTER_API_KEY` in the Render environment for OpenRouter-enabled analysis. `OPENROUTER_MODEL` defaults to `openai/gpt-oss-20b`; `OPENROUTER_TIMEOUT_SECONDS` defaults to 15.
 4. Set `CORS_ORIGINS` to the exact Vercel frontend origin, for example `https://briefready.vercel.app`.
 5. The Blueprint uses the `briefready-data` persistent disk mounted at `/var/data` and sets `DB_PATH=/var/data/briefready.db`.
 
@@ -118,7 +118,7 @@ Keep API keys in Render environment variables, never in `render.yaml` or source 
 5. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` to the same Supabase project used by the backend.
 6. Enable anonymous sign-ins in Supabase under **Authentication → Sign-In Providers**. Anonymous sessions do not require an email redirect URL.
 
-If the backend itself is deployed on Vercel, set `GROQ_API_KEY` and `GROQ_MODEL=openai/gpt-oss-20b` in the backend project's environment. `GROQ_TIMEOUT_SECONDS` is optional and defaults to 15; keep it within the function's configured maximum duration. Set the existing database and Supabase backend variables there as before.
+If the backend itself is deployed on Vercel, set `OPENROUTER_API_KEY` and `OPENROUTER_MODEL=openai/gpt-oss-20b` in the backend project's environment. `OPENROUTER_TIMEOUT_SECONDS` is optional and defaults to 15; keep it within the function's configured maximum duration. Set the existing database and Supabase backend variables there as before.
 
 Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the Render backend environment as well. The backend verifies asymmetric Supabase JWTs from the project JWKS; for legacy HS256 projects it verifies tokens through Supabase Auth's `/auth/v1/user` endpoint. Do not configure a JWT signing secret or service-role key in the frontend.
 
