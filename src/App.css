@@ -140,21 +140,7 @@ linear-gradient(118deg,transparent 0 62%,rgba(201,232,208,.16) 76%,transparent 9
 .steps-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.step-card{border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.86);padding:20px}.step-card>span{width:34px;height:34px;border-radius:50%;background:#dff1e5;color:var(--forest);display:grid;place-items:center;font-weight:800}.step-card h3{font-size:15px;margin:16px 0 8px}.step-card p{font-size:12px;line-height:1.7;color:var(--muted)}
 .share-main{width:min(800px,calc(100% - 40px));margin:auto;padding:50px 0}.share-card{border:1px solid var(--line);border-radius:20px;background:white;padding:38px}.share-card>h1{font-size:34px}.share-card section{border-top:1px solid #edf2ee;padding:14px 0}.share-card h2{text-transform:capitalize;font-size:13px;color:var(--forest)}.share-card p,.share-card li{font-size:13px;color:#596960;line-height:1.7}
 .loading-card{border:1px solid var(--line);border-radius:16px;background:white;padding:60px;text-align:center}
-.auth-main{max-width:560px}
-.auth-card{border:1px solid rgba(192,219,199,.85);border-radius:20px;background:rgba(255,255,255,.82);backdrop-filter:blur(12px);padding:34px;box-shadow:0 18px 48px rgba(31,122,76,.09)}
-.auth-card h1{font-family:Manrope,sans-serif;font-size:30px;letter-spacing:-1px;margin:6px 0}
-.auth-card>p{font-size:13px}
-.auth-form{display:grid;gap:14px;margin-top:22px}
-.auth-form label{display:grid;gap:7px;color:#53665c;font-size:12px;font-weight:800}
-.auth-form input{height:44px;border:1px solid var(--line);border-radius:10px;background:white;padding:0 12px;color:var(--ink);outline:none}
-.auth-form input:focus{border-color:#85b999;box-shadow:0 0 0 3px rgba(82,214,142,.12)}
-.auth-form .primary-button{width:100%;margin-top:5px}
-.auth-switch{color:var(--muted);font-size:12px;text-align:center;margin:20px 0 0}
-.auth-switch button{border:0;background:transparent;color:var(--forest);font-weight:800;text-decoration:underline}
-.auth-button{height:34px;border:1px solid var(--line);border-radius:18px;background:white;padding:0 12px;color:#53665c;font-size:12px;font-weight:800}
-.auth-success{margin:12px 0 0;padding:11px 14px;border:1px solid #b9ddc3;border-radius:10px;background:#f0faf2;color:var(--deep);font-size:13px}
-.auth-header-error{position:fixed;top:82px;right:24px;z-index:40;padding:10px 14px;border:1px solid #edbebe;border-radius:10px;background:#fff7f7;color:#9d4242;font-size:12px}
+.session-retry{margin-top:14px}
 
 @media(max-width:900px){.topbar{padding:0 20px}.home-main{padding-top:30px}.hero-banner h1{font-size:34px}.findings-grid{grid-template-columns:repeat(2,1fr)}.steps-grid{grid-template-columns:repeat(2,1fr)}.project-main{grid-template-columns:48px 1fr 90px 20px}.clarity-grid{grid-template-columns:220px 1fr}}
 @media(max-width:680px){.topbar{height:66px}.logo img{width:144px}.mobile-menu{display:flex}.nav-links{display:none;position:absolute;top:58px;right:20px;width:220px;padding:10px;border:1px solid var(--line);border-radius:14px;background:white;box-shadow:0 15px 35px rgba(31,122,76,.12)}.nav-links.open{display:flex;flex-direction:column;align-items:stretch}.nav-links a{padding:9px}.home-main{width:min(100% - 24px,940px);padding-top:24px}.hero-banner h1{font-size:28px;letter-spacing:-1.5px}.hero-banner br{display:none}.input-card textarea{height:220px}.input-toolbar{align-items:flex-end}.samples{display:none}.counter{margin-left:auto}.page-main,.workspace-main{width:calc(100% - 24px);padding-top:24px}.page-heading h1{font-size:30px}.page-heading .primary-button{height:40px}.project-main{grid-template-columns:44px 1fr 20px}.mini-progress{display:none}.clarity-grid{grid-template-columns:1fr}.workspace-top{grid-template-columns:auto 1fr}.workspace-top>.outline-button{grid-column:1/-1}.title-input{font-size:21px}.findings-grid,.brief-grid,.steps-grid,.proposal-tools-grid{grid-template-columns:1fr}.question-item{grid-template-columns:1fr}.section-heading{align-items:flex-start;gap:10px}.action-row{flex-direction:column}.brief-card{grid-template-columns:44px 1fr}.card-actions{grid-column:1/-1}.list-toolbar{flex-direction:column}.search-box{max-width:none}}
-@media(max-width:680px){.auth-card{padding:24px 18px}.auth-header-error{top:72px;left:12px;right:12px}}

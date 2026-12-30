@@ -108,7 +108,7 @@ def test_sqlite_ownership_migration_preserves_unassigned_legacy_projects(tmp_pat
         conn.close()
 
 
-def test_supabase_jwt_is_verified_before_private_api_access(monkeypatch):
+def test_supabase_anonymous_jwt_is_verified_before_private_api_access(monkeypatch):
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     project_url = "https://briefready-test.supabase.co"
     monkeypatch.setattr(backend_app, "SUPABASE_URL", project_url)
@@ -128,6 +128,7 @@ def test_supabase_jwt_is_verified_before_private_api_access(monkeypatch):
             "iss": f"{project_url}/auth/v1",
             "aud": "authenticated",
             "role": "authenticated",
+            "is_anonymous": True,
             "exp": int(time.time()) + 60,
         },
         private_key,

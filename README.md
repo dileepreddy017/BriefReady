@@ -48,7 +48,9 @@ SUPABASE_URL=https://your-project.supabase.co
 SUPABASE_PUBLISHABLE_KEY=your-publishable-key
 ```
 
-Use the same Supabase project URL and publishable key in the frontend `VITE_` variables. Publishable/anon keys are designed for client use; never use a service-role key in the frontend or commit credentials. Email confirmation behavior is controlled in Supabase Auth settings.
+Use the same Supabase project URL and publishable key in the frontend `VITE_` variables. Publishable/anon keys are designed for client use; never use a service-role key in the frontend or commit credentials.
+
+Enable anonymous sign-ins in Supabase under **Authentication → Sign-In Providers**. BriefReady restores the existing browser session or creates an anonymous session automatically; there is no visible account flow. Anonymous sessions are specific to a browser profile. Clearing its site data or switching devices creates a new identity, and projects owned by the previous identity cannot be recovered automatically.
 
 ## Tests
 
@@ -68,13 +70,13 @@ py -3.12 -m pytest backend/test_postgres.py -q
 
 ## PostgreSQL schema
 
-Set `DATABASE_URL` to the Supabase PostgreSQL connection string to use PostgreSQL. When it is absent, the backend continues to use SQLite at `DB_PATH` (or `backend/briefready.db` by default), including the existing Render persistent-disk configuration. Apply pending PostgreSQL schema migrations before starting the authenticated backend:
+Set `DATABASE_URL` to the Supabase PostgreSQL connection string to use PostgreSQL. When it is absent, the backend continues to use SQLite at `DB_PATH` (or `backend/briefready.db` by default), including the existing Render persistent-disk configuration. Apply pending PostgreSQL schema migrations before starting the API backend:
 
 ```powershell
 py -3.12 -m backend.migrate_postgres
 ```
 
-Migration 002 adds `projects.owner_id`. Existing projects are preserved with a null owner and are deliberately not visible to signed-in users until an administrator assigns them to the correct Supabase user ID. Do not assign all legacy projects to the first user automatically.
+Migration 002 adds `projects.owner_id`. Existing projects are preserved with a null owner and are deliberately not visible to authenticated browser sessions until an administrator assigns them to the correct Supabase user ID. Do not assign all legacy projects to the first user automatically.
 
 Run a read-only preflight first. It reports row counts for all six tables, duplicate IDs, existing target records, and unresolved foreign keys. It does not apply schema migrations or write to either database:
 
@@ -111,10 +113,10 @@ Use `--source` if the SQLite file is not at `DB_PATH`. To create only an empty P
 3. Use `npm run build` as the build command and `dist` as the output directory.
 4. Set `VITE_API_URL` to the public Render backend URL, such as `https://briefready-api.onrender.com`.
 5. Set `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` to the same Supabase project used by the backend.
-6. Add the Vercel site URL to Supabase Auth's allowed redirect URLs and configure the desired email-confirmation behavior.
+6. Enable anonymous sign-ins in Supabase under **Authentication → Sign-In Providers**. Anonymous sessions do not require an email redirect URL.
 
 Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in the Render backend environment as well. The backend verifies asymmetric Supabase JWTs from the project JWKS; for legacy HS256 projects it verifies tokens through Supabase Auth's `/auth/v1/user` endpoint. Do not configure a JWT signing secret or service-role key in the frontend.
 
-Production builds require `VITE_API_URL` and the Supabase frontend variables; missing Auth configuration is shown on the sign-in page. For local development, the API continues to default to `http://127.0.0.1:8000`.
+Production builds require `VITE_API_URL` and the Supabase frontend variables; missing Supabase configuration or an anonymous-session failure displays a retry option. For local development, the API continues to default to `http://127.0.0.1:8000`.
 
 SQLite is kept in a persistent Render disk. It remains a single-instance data store and is not a horizontally scaled database solution.
