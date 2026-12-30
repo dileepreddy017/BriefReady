@@ -2,6 +2,7 @@ import sqlite3
 import psycopg
 import time
 import json
+import io
 import logging
 from email.message import Message
 from urllib.error import HTTPError
@@ -453,7 +454,20 @@ def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
 
     def fake_urlopen(request, timeout):
         attempts.append(request)
-        raise HTTPError(request.full_url, 401, "unauthorized", Message(), None)
+        body = json.dumps({
+            "error": {
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+                "message": "Invalid key: test-groq-key",
+            },
+        }).encode("utf-8")
+        raise HTTPError(
+            request.full_url,
+            401,
+            "unauthorized",
+            Message(),
+            io.BytesIO(body),
+        )
 
     monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
     with pytest.raises(ai_provider.AIProviderError, match="Groq rejected the API key") as error:
@@ -463,6 +477,125 @@ def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
 
     assert len(attempts) == 1
     assert "test-groq-key" not in str(error.value)
+    assert error.value.status_code == 401
+    assert error.value.error_category == "authentication"
+    assert error.value.provider_error_type == "authentication_error"
+    assert error.value.provider_error_code == "invalid_api_key"
+    assert "test-groq-key" not in error.value.provider_error_message
+
+
+@pytest.mark.parametrize(
+    ("status_code", "provider_error", "category", "message"),
+    [
+        (
+            403,
+            {"type": "permission_error", "code": "access_denied"},
+            "permission",
+            "Groq API key lacks permission for this request",
+        ),
+        (
+            429,
+            {"type": "rate_limit_error", "code": "rate_limit_exceeded"},
+            "rate_limit",
+            "Groq rate limit reached",
+        ),
+        (
+            400,
+            {"type": "invalid_request_error", "code": "model_not_found"},
+            "unsupported_model",
+            "Groq model is unavailable or unsupported",
+        ),
+        (
+            400,
+            {"type": "invalid_request_error", "code": "invalid_schema"},
+            "malformed_request",
+            "Groq rejected a malformed request",
+        ),
+        (
+            503,
+            {"type": "server_error", "code": "overloaded"},
+            "service_unavailable",
+            "Groq service is temporarily unavailable",
+        ),
+    ],
+)
+def test_groq_provider_classifies_http_errors(
+    monkeypatch,
+    status_code,
+    provider_error,
+    category,
+    message,
+):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+
+    def fake_urlopen(request, timeout):
+        body = json.dumps({"error": provider_error}).encode("utf-8")
+        raise HTTPError(
+            request.full_url,
+            status_code,
+            "provider error",
+            Message(),
+            io.BytesIO(body),
+        )
+
+    monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
+    with pytest.raises(ai_provider.AIProviderError, match=message) as error:
+        ai_provider.generate_json_completion(
+            "system", "user", "schema", {"type": "object"}
+        )
+
+    assert error.value.status_code == status_code
+    assert error.value.error_category == category
+    assert error.value.provider_error_type == provider_error["type"]
+    assert error.value.provider_error_code == provider_error["code"]
+
+
+def test_groq_failure_logs_sanitized_provider_details(
+    monkeypatch,
+    caplog,
+):
+    client_text = "Private restaurant client note"
+    api_key = "test-groq-key"
+    monkeypatch.setenv("GROQ_API_KEY", api_key)
+
+    def fake_urlopen(request, timeout):
+        body = json.dumps({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_schema",
+                "message": (
+                    f"Invalid schema for {client_text}; "
+                    f"key={api_key}; Bearer {api_key}"
+                ),
+            },
+        }).encode("utf-8")
+        raise HTTPError(
+            request.full_url,
+            400,
+            "bad request",
+            Message(),
+            io.BytesIO(body),
+        )
+
+    monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
+    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
+    caplog.set_level(logging.WARNING, logger="briefready")
+
+    analysis, status = backend_app.try_groq(client_text)
+
+    assert analysis is None
+    assert status == "Groq rejected a malformed request"
+    assert client_text not in caplog.text
+    assert api_key not in caplog.text
+    request_log = next(
+        record for record in caplog.records
+        if record.message.startswith("ai_request_failed ")
+    )
+    assert request_log.ai_http_status == 400
+    assert request_log.ai_error_category == "malformed_request"
+    assert request_log.ai_provider_error_type == "invalid_request_error"
+    assert request_log.ai_provider_error_code == "invalid_schema"
+    assert "[redacted]" in request_log.ai_provider_error_message
 
 
 def test_groq_malformed_analysis_falls_back_without_logging_client_text(

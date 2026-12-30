@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import re
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -13,9 +14,139 @@ DEFAULT_GROQ_TIMEOUT_SECONDS = 15
 
 
 class AIProviderError(Exception):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        error_category: str | None = None,
+        provider_error_type: str | None = None,
+        provider_error_code: str | None = None,
+        provider_error_message: str | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.error_category = error_category
+        self.provider_error_type = provider_error_type
+        self.provider_error_code = provider_error_code
+        self.provider_error_message = provider_error_message
+
+
+def _sanitize_provider_value(
+    value: Any,
+    api_key: str,
+    request_contents: tuple[str, ...],
+    limit: int,
+) -> str | None:
+    if not isinstance(value, str):
+        return None
+    for private_value in (api_key, *request_contents):
+        if private_value:
+            value = value.replace(private_value, "[redacted]")
+    value = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", value)
+    value = re.sub(r"(?i)\bgsk_[a-z0-9_-]+", "[redacted]", value)
+    value = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    return " ".join(value.split())[:limit] or None
+
+
+def _read_provider_error(
+    error: HTTPError,
+    api_key: str,
+    request_contents: tuple[str, ...],
+) -> tuple[str | None, str | None, str | None]:
+    try:
+        response_body = error.read(8192)
+        response_data: Any = json.loads(response_body)
+    except (AttributeError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None, None, None
+
+    error_data = response_data.get("error") if isinstance(response_data, dict) else None
+    if not isinstance(error_data, dict):
+        return None, None, None
+    return (
+        _sanitize_provider_value(error_data.get("type"), api_key, request_contents, 100),
+        _sanitize_provider_value(error_data.get("code"), api_key, request_contents, 100),
+        _sanitize_provider_value(
+            error_data.get("message"),
+            api_key,
+            request_contents,
+            500,
+        ),
+    )
+
+
+def _is_unsupported_model(
+    status_code: int,
+    provider_error_code: str | None,
+    provider_error_message: str | None,
+) -> bool:
+    if status_code not in (400, 404, 422):
+        return False
+    details = " ".join((provider_error_code or "", provider_error_message or "")).casefold()
+    return any(
+        marker in details
+        for marker in (
+            "model_not_found",
+            "model_not_available",
+            "model_decommissioned",
+            "unsupported_model",
+            "model_not_supported",
+            "model is not supported",
+            "model not found",
+            "model does not exist",
+            "model is unavailable",
+            "model unavailable",
+            "model is not available",
+        )
+    ) or bool(
+        re.search(
+            r"\bmodel\b.{0,80}\b(?:not found|not available|unsupported|"
+            r"does not exist|doesn't exist|decommissioned)\b",
+            details,
+        )
+    )
+
+
+def _http_error(
+    error: HTTPError,
+    api_key: str,
+    request_contents: tuple[str, ...],
+) -> AIProviderError:
+    provider_error_type, provider_error_code, provider_error_message = (
+        _read_provider_error(error, api_key, request_contents)
+    )
+    if error.code == 401:
+        category = "authentication"
+        message = "Groq rejected the API key"
+    elif error.code == 403:
+        category = "permission"
+        message = "Groq API key lacks permission for this request"
+    elif error.code == 429:
+        category = "rate_limit"
+        message = "Groq rate limit reached"
+    elif _is_unsupported_model(
+        error.code,
+        provider_error_code,
+        provider_error_message,
+    ):
+        category = "unsupported_model"
+        message = "Groq model is unavailable or unsupported"
+    elif error.code in (400, 422):
+        category = "malformed_request"
+        message = "Groq rejected a malformed request"
+    elif 500 <= error.code <= 599:
+        category = "service_unavailable"
+        message = "Groq service is temporarily unavailable"
+    else:
+        category = "api_error"
+        message = f"Groq API request failed (HTTP {error.code})"
+    return AIProviderError(
+        message,
+        status_code=error.code,
+        error_category=category,
+        provider_error_type=provider_error_type,
+        provider_error_code=provider_error_code,
+        provider_error_message=provider_error_message,
+    )
 
 
 def is_configured() -> bool:
@@ -117,17 +248,11 @@ def generate_json_completion(
             if delay is not None:
                 time.sleep(delay)
                 continue
-            if exc.code in (401, 403):
-                raise AIProviderError(
-                    "Groq rejected the API key", status_code=exc.code
-                ) from exc
-            if exc.code == 429:
-                message = "Groq rate limit reached"
-            elif 500 <= exc.code <= 599:
-                message = "Groq service is temporarily unavailable"
-            else:
-                message = f"Groq API request failed (HTTP {exc.code})"
-            raise AIProviderError(message, status_code=exc.code) from exc
+            raise _http_error(
+                exc,
+                api_key,
+                (system_prompt, user_prompt),
+            ) from exc
         except TimeoutError as exc:
             raise AIProviderError("Groq request timed out") from exc
         except URLError as exc:

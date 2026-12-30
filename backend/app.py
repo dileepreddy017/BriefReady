@@ -971,8 +971,17 @@ def try_groq(raw: str):
             ANALYSIS_RESPONSE_SCHEMA,
         )
     except AIProviderError as exc:
+        error_details = {
+            "ai_provider": "groq",
+            "ai_http_status": exc.status_code,
+            "ai_error_category": exc.error_category,
+            "ai_provider_error_type": exc.provider_error_type,
+            "ai_provider_error_code": exc.provider_error_code,
+            "ai_provider_error_message": exc.provider_error_message,
+        }
         logger.warning(
-            "ai_request_failed",
+            "ai_request_failed %s",
+            json.dumps(error_details, separators=(",", ":"), ensure_ascii=True),
             extra={
                 "ai_provider": "groq",
                 "ai_request_duration_ms": round(
@@ -981,6 +990,10 @@ def try_groq(raw: str):
                 ),
                 "ai_http_status": exc.status_code,
                 "ai_error_type": type(exc).__name__,
+                "ai_error_category": exc.error_category,
+                "ai_provider_error_type": exc.provider_error_type,
+                "ai_provider_error_code": exc.provider_error_code,
+                "ai_provider_error_message": exc.provider_error_message,
             },
         )
         return None, str(exc)
