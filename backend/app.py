@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, List, Literal, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from urllib.request import Request as URLRequest, urlopen
 
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -162,6 +163,24 @@ def get_current_user(
     return verify_supabase_access_token(credentials.credentials)
 
 
+def _normalize_database_url(database_url: str) -> str:
+    parsed = urlsplit(database_url)
+    if parsed.password is None or "@" not in parsed.password:
+        return database_url
+
+    username = quote(unquote(parsed.username or ""), safe="")
+    password = quote(unquote(parsed.password), safe="")
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("DATABASE_URL must include a hostname")
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    if parsed.port:
+        hostname = f"{hostname}:{parsed.port}"
+    netloc = f"{username}:{password}@{hostname}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
 def connect_database(database_url: Optional[str] = None) -> DatabaseConnection:
     database_url = database_url or os.getenv("DATABASE_URL")
     if database_url:
@@ -169,7 +188,7 @@ def connect_database(database_url: Optional[str] = None) -> DatabaseConnection:
         from psycopg.rows import dict_row
 
         connection = psycopg.connect(
-            database_url,
+            _normalize_database_url(database_url),
             row_factory=dict_row,
             prepare_threshold=None,
         )

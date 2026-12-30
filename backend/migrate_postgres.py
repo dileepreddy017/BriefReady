@@ -1,18 +1,22 @@
 import os
 from pathlib import Path
 
-from .app import connect_database, utcnow
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
 
 
 MIGRATION_FILES = (
-    (1, Path(__file__).resolve().parent / "migrations" / "001_initial_schema.sql"),
-    (2, Path(__file__).resolve().parent / "migrations" / "002_project_ownership.sql"),
+    (1, BASE_DIR / "migrations" / "001_initial_schema.sql"),
+    (2, BASE_DIR / "migrations" / "002_project_ownership.sql"),
 )
 
 
 def apply_migrations(database_url: str) -> bool:
     if not database_url:
         raise ValueError("DATABASE_URL is required to apply PostgreSQL migrations")
+
+    from .app import connect_database, utcnow
 
     conn = connect_database(database_url)
     try:
@@ -47,6 +51,7 @@ def apply_migrations(database_url: str) -> bool:
 
 
 def main():
+    load_dotenv(BASE_DIR / ".env", override=True)
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise SystemExit("Set DATABASE_URL before applying PostgreSQL migrations.")

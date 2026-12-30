@@ -1,4 +1,5 @@
 import sqlite3
+import psycopg
 import time
 
 import jwt
@@ -42,6 +43,27 @@ def test_health_reports_database_connection_failure(monkeypatch):
     response = client.get("/api/health")
     assert response.status_code == 503
     assert response.json()["detail"] == "Database unavailable"
+
+
+def test_postgres_connection_encodes_reserved_password_characters(monkeypatch):
+    database_url = "postgresql://postgres:p@ssword@db.example.com:5432/briefready"
+    received = {}
+
+    def fake_connect(url, **kwargs):
+        received["url"] = url
+        received["kwargs"] = kwargs
+        return object()
+
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setattr(psycopg, "connect", fake_connect)
+
+    connection = backend_app.connect_database()
+
+    assert received["url"] == (
+        "postgresql://postgres:p%40ssword@db.example.com:5432/briefready"
+    )
+    assert received["kwargs"]["prepare_threshold"] is None
+    assert connection.is_postgres is True
 
 
 def test_private_endpoints_require_a_bearer_token(monkeypatch):
