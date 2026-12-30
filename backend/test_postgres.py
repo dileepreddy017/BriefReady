@@ -75,7 +75,7 @@ def postgres_client(monkeypatch):
     pytest.importorskip("psycopg")
     apply_migrations(database_url)
     monkeypatch.setenv("DATABASE_URL", database_url)
-    monkeypatch.setattr(backend_app, "try_gemini", lambda _: (None, "test fallback"))
+    monkeypatch.setattr(backend_app, "try_groq", lambda _: (None, "test fallback"))
     monkeypatch.setitem(
         backend_app.app.dependency_overrides,
         backend_app.get_current_user,

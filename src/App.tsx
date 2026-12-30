@@ -264,11 +264,13 @@ function Home() {
     setLoading(true)
     setError('')
     try {
-      const result = await api<{ id: string; ai_status: string }>('/api/analyse', {
+      const result = await api<{ id: string; ai_status: string; project: Project }>('/api/analyse', {
         method: 'POST',
         body: JSON.stringify({ title: 'Untitled Project', raw_request: text.trim() }),
       })
-      navigate(`/workspace/${result.id}`, { state: { aiStatus: result.ai_status } })
+      navigate(`/workspace/${result.id}`, {
+        state: { aiStatus: result.ai_status, initialProject: result.project },
+      })
     } catch (err: unknown) {
       setError(getErrorMessage(err))
     } finally {
@@ -316,10 +318,23 @@ function Workspace() {
   const { id } = useParams()
   const navigate = useNavigate()
   const location = useLocation()
-  const [aiStatus, setAiStatus] = useState((location.state as { aiStatus?: string } | null)?.aiStatus)
-  const [project, setProject] = useState<Project | null>(null)
+  const routeState = location.state as {
+    aiStatus?: string
+    initialProject?: Project
+  } | null
+  const initialProject = routeState?.initialProject?.id === id
+    ? routeState?.initialProject ?? null
+    : null
+  const [aiStatus, setAiStatus] = useState(
+    initialProject
+      ? (initialProject.analysis as Analysis).ai_status
+      : routeState?.aiStatus,
+  )
+  const [project, setProject] = useState<Project | null>(initialProject)
   const [answers, setAnswers] = useState<Record<string, string>>({})
-  const [briefEdit, setBriefEdit] = useState<Brief>({})
+  const [briefEdit, setBriefEdit] = useState<Brief>(
+    (initialProject?.brief as Brief) ?? {},
+  )
   const [saving, setSaving] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
@@ -339,6 +354,7 @@ function Workspace() {
   useEffect(() => {
     let cancelled = false
     if (!id) return
+    if (initialProject) return () => { cancelled = true }
     api<Project>(`/api/projects/${id}`)
       .then((data) => {
         if (cancelled) return
@@ -352,7 +368,7 @@ function Workspace() {
         if (!cancelled) setError(getErrorMessage(err))
       })
     return () => { cancelled = true }
-  }, [id])
+  }, [id, initialProject])
 
   if (!project) return <main className="page-main"><div className="loading-card">{error || 'Loading workspace...'}</div></main>
   const analysis = project.analysis as Analysis
@@ -363,13 +379,33 @@ function Workspace() {
     setSubmitting(true)
     setError('')
     try {
-      const result = await api<{ ai_status: string }>(`/api/projects/${id}/answers`, {
+      const result = await api<{
+        ai_status: string
+        analysis: Analysis
+        brief: Brief
+        completeness: number
+        status: string
+        questions: ClarificationQuestion[]
+        history_entry: NonNullable<Project['history']>[number]
+        updated_at: string
+      }>(`/api/projects/${id}/answers`, {
         method: 'POST',
         body: JSON.stringify({ answers: payload }),
       })
       setAiStatus(result.ai_status)
+      setProject((current) => current ? {
+        ...current,
+        analysis: result.analysis,
+        brief: result.brief,
+        completeness: result.completeness,
+        status: result.status,
+        questions: result.questions,
+        history: [result.history_entry, ...(current.history ?? [])],
+        updated_at: result.updated_at,
+      } : current)
+      setBriefEdit(result.brief)
+      setAnswers({})
       setToast('Analysis updated')
-      await load()
     } catch (err: unknown) {
       setError(getErrorMessage(err))
     } finally {
@@ -566,6 +602,11 @@ function Workspace() {
       </section>
     </main>
   )
+}
+
+function WorkspaceRoute() {
+  const { id } = useParams()
+  return <Workspace key={id} />
 }
 
 function Projects() {
@@ -837,7 +878,7 @@ function AppContent({
   return (
     <Routes>
       <Route path="/" element={<Home />} />
-      <Route path="/workspace/:id" element={<Workspace />} />
+      <Route path="/workspace/:id" element={<WorkspaceRoute />} />
       <Route path="/projects" element={<Projects />} />
       <Route path="/briefs" element={<Briefs />} />
       <Route path="/how-it-works" element={<HowItWorks />} />

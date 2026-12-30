@@ -1,16 +1,21 @@
 import sqlite3
 import psycopg
 import time
+import json
+import logging
+from email.message import Message
+from urllib.error import HTTPError
 
 import jwt
 import pytest
 from fastapi.testclient import TestClient
 import backend.app as backend_app
+import backend.ai_provider as ai_provider
 from backend.app import app
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 client = TestClient(app)
-real_try_gemini = backend_app.try_gemini
+real_try_groq = backend_app.try_groq
 TEST_USER_ID = "11111111-1111-4111-8111-111111111111"
 
 
@@ -18,7 +23,7 @@ TEST_USER_ID = "11111111-1111-4111-8111-111111111111"
 def isolate_database(tmp_path, monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.setattr(backend_app, "DB_PATH", tmp_path / "test.db")
-    monkeypatch.setattr(backend_app, "try_gemini", lambda _: (None, "test fallback"))
+    monkeypatch.setattr(backend_app, "try_groq", lambda _: (None, "test fallback"))
     monkeypatch.setitem(
         app.dependency_overrides,
         backend_app.get_current_user,
@@ -32,7 +37,8 @@ def test_health():
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
     assert response.json()["database"] == "connected"
-    assert "gemini_configured" in response.json()
+    assert "ai_configured" in response.json()
+    assert response.json()["gemini_configured"] is False
 
 
 def test_health_reports_database_connection_failure(monkeypatch):
@@ -230,11 +236,7 @@ def test_project_and_brief_data_are_scoped_to_the_owner(monkeypatch):
     assert client.get(f"/api/projects/{project_id}").status_code == 200
 
 
-def test_gemini_response_is_validated(monkeypatch):
-    from types import SimpleNamespace
-    import json
-    from google import genai
-
+def test_groq_response_is_validated(monkeypatch):
     findings = [
         {
             "category": category,
@@ -251,25 +253,71 @@ def test_gemini_response_is_validated(monkeypatch):
         "questions": [],
     }
 
-    class FakeGeminiClient:
-        def __init__(self, **kwargs):
-            assert kwargs["api_key"] == "test-gemini-key"
-            self.models = SimpleNamespace(generate_content=self.generate_content)
+    def fake_completion(system_prompt, user_prompt, schema_name, schema):
+        assert "six categories" in system_prompt
+        assert user_prompt == "Build a project."
+        assert schema_name == "briefready_requirement_analysis"
+        assert schema["required"] == [
+            "overview", "findings", "vague_expressions", "questions",
+        ]
+        return json.dumps(payload)
 
-        def generate_content(self, **kwargs):
-            assert kwargs["model"] == "gemini-flash-latest"
-            assert kwargs["contents"].endswith("Build a project.")
-            return SimpleNamespace(text=json.dumps(payload))
-
-    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
-    monkeypatch.setattr(genai, "Client", FakeGeminiClient)
-    monkeypatch.setattr(backend_app, "try_gemini", real_try_gemini)
-    analysis, status = backend_app.try_gemini("Build a project.")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setattr(
+        backend_app,
+        "generate_json_completion",
+        fake_completion,
+    )
+    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
+    analysis, status = backend_app.try_groq("Build a project.")
 
     assert status == "connected"
     assert analysis is not None
     assert analysis.ai_status == "connected"
     assert len(analysis.findings) == len(backend_app.CATEGORIES)
+
+
+def test_groq_validation_rejects_product_as_constraint_and_honours_negation():
+    source = (
+        "The objective is an online food-ordering platform. "
+        "Measurable success criteria are missing."
+    )
+    findings = []
+    for category in backend_app.CATEGORIES:
+        findings.append({
+            "category": category,
+            "status": "MISSING",
+            "evidence": "",
+            "explanation": "No details were supplied.",
+        })
+    findings[0].update({
+        "status": "CONFIRMED",
+        "evidence": "online food-ordering platform",
+    })
+    findings[4].update({
+        "status": "CONFIRMED",
+        "evidence": "online food-ordering platform",
+    })
+    findings[5].update({
+        "status": "CONFIRMED",
+        "evidence": "Measurable success criteria are missing",
+    })
+    analysis = backend_app._analysis_from_provider_response({
+        "overview": source,
+        "findings": findings,
+        "vague_expressions": [],
+        "questions": [],
+    }, source)
+    by_category = {item.category: item for item in analysis.findings}
+
+    assert by_category["Project Objective"].status == "CONFIRMED"
+    assert by_category["Project Constraints"].status == "MISSING"
+    assert by_category["Project Constraints"].evidence == ""
+    assert by_category["Project Expectations"].status == "MISSING"
+    assert by_category["Project Expectations"].evidence == (
+        "Measurable success criteria are missing"
+    )
 
 
 def test_analysis_completeness_formula():
@@ -295,14 +343,208 @@ def test_analysis_completeness_formula():
     ]
 
 
-def test_fallback_does_not_repeat_evidence_or_invent_objective():
+def test_fallback_keeps_evidence_in_its_relevant_categories():
     analysis = backend_app.classify_categories(
         "Build a website with checkout for freelancers. Use modern green design. Budget is $5000."
     )
     assert analysis.findings[0].status == "MISSING"
-    evidence = [item.evidence for item in analysis.findings if item.evidence]
-    assert len(evidence) == len(set(evidence))
+    assert "checkout" in analysis.findings[2].evidence.lower()
+    assert "freelancers" in analysis.findings[1].evidence.lower()
+    assert "$5000" in analysis.findings[4].evidence
+    assert "platform" not in analysis.findings[4].evidence.lower()
     assert analysis.findings[3].status == "UNCLEAR"
+
+
+def test_restaurant_food_ordering_fallback_categories_and_negation():
+    analysis = backend_app.classify_categories(
+        "The objective is an online food-ordering platform for local restaurants and diners, "
+        "with a budget of ₹2 lakh and a 2-month timeline. "
+        "Customers can browse menus, place food orders, and pay online. "
+        "The design should be modern, clean, and responsive, but the visual direction is unclear. "
+        "Measurable success criteria are missing."
+    )
+    findings = {item.category: item for item in analysis.findings}
+
+    assert findings["Project Objective"].status == "CONFIRMED"
+    assert "online food-ordering platform" in findings["Project Objective"].evidence
+    assert findings["Users & Audience"].status == "CONFIRMED"
+    assert "restaurants" in findings["Users & Audience"].evidence.lower()
+    assert findings["Functionality"].status == "CONFIRMED"
+    assert "food-ordering" in findings["Functionality"].evidence.lower()
+    assert findings["Design"].status == "UNCLEAR"
+    assert findings["Project Constraints"].status == "CONFIRMED"
+    assert "₹2 lakh" in findings["Project Constraints"].evidence
+    assert "2-month timeline" in findings["Project Constraints"].evidence
+    assert "platform" not in findings["Project Constraints"].evidence.lower()
+    assert findings["Project Expectations"].status == "MISSING"
+    assert "success criteria are missing" in findings["Project Expectations"].evidence.lower()
+
+
+def _api_response(content):
+    return type(
+        "FakeResponse",
+        (),
+        {
+            "__enter__": lambda self: self,
+            "__exit__": lambda self, *args: False,
+            "read": lambda self: json.dumps({
+                "choices": [{"message": {"content": content}}],
+            }).encode("utf-8"),
+        },
+    )()
+
+
+def test_groq_provider_sends_strict_json_schema_with_configured_model(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("GROQ_TIMEOUT_SECONDS", "12")
+    received = {}
+
+    def fake_urlopen(request, timeout):
+        received["url"] = request.full_url
+        received["authorization"] = request.get_header("Authorization")
+        received["payload"] = json.loads(request.data)
+        received["timeout"] = timeout
+        return _api_response('{"result": "ok"}')
+
+    monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
+    content = ai_provider.generate_json_completion(
+        "system prompt",
+        "private client notes",
+        "schema_name",
+        {"type": "object"},
+    )
+
+    assert content == '{"result": "ok"}'
+    assert received["url"] == ai_provider.GROQ_API_URL
+    assert received["authorization"] == "Bearer test-groq-key"
+    assert received["payload"]["model"] == "openai/gpt-oss-20b"
+    assert received["payload"]["response_format"]["json_schema"]["strict"] is True
+    assert received["payload"]["response_format"]["json_schema"]["schema"] == {
+        "type": "object",
+    }
+    assert received["timeout"] == 12
+
+
+def test_groq_provider_retries_a_rate_limit_once(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    headers = Message()
+    headers["Retry-After"] = "0"
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise HTTPError(request.full_url, 429, "rate limited", headers, None)
+        return _api_response('{"result": "ok"}')
+
+    monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
+    monkeypatch.setattr(ai_provider.time, "sleep", lambda _: None)
+
+    assert ai_provider.generate_json_completion(
+        "system", "user", "schema", {"type": "object"}
+    ) == '{"result": "ok"}'
+    assert len(attempts) == 2
+
+
+def test_groq_provider_failure_is_sanitized_and_not_retried(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        attempts.append(request)
+        raise HTTPError(request.full_url, 401, "unauthorized", Message(), None)
+
+    monkeypatch.setattr(ai_provider, "urlopen", fake_urlopen)
+    with pytest.raises(ai_provider.AIProviderError, match="Groq rejected the API key") as error:
+        ai_provider.generate_json_completion(
+            "system", "user", "schema", {"type": "object"}
+        )
+
+    assert len(attempts) == 1
+    assert "test-groq-key" not in str(error.value)
+
+
+def test_groq_malformed_analysis_falls_back_without_logging_client_text(
+    monkeypatch,
+    caplog,
+):
+    client_text = "Private restaurant client note: invalid model output."
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.setattr(
+        backend_app,
+        "generate_json_completion",
+        lambda *args: "{malformed",
+    )
+    monkeypatch.setattr(backend_app, "try_groq", real_try_groq)
+    caplog.set_level(logging.INFO, logger="briefready")
+
+    analysis, status = backend_app.try_groq(client_text)
+
+    assert analysis is None
+    assert status == "Groq returned invalid structured output"
+    assert "ai_request_completed" in caplog.text
+    assert "ai_response_validation_failed" in caplog.text
+    assert client_text not in caplog.text
+    request_log = next(
+        record for record in caplog.records
+        if record.message == "ai_request_completed"
+    )
+    assert request_log.ai_provider == "groq"
+    assert request_log.ai_request_duration_ms >= 0
+
+
+def test_analysis_returns_complete_workspace_after_one_ai_request(monkeypatch):
+    raw_request = "An online food-ordering platform with checkout. Budget is ₹2 lakh."
+    calls = []
+    analysis = backend_app.classify_categories(raw_request)
+
+    def fake_ai_request(text):
+        calls.append(text)
+        return analysis, "connected"
+
+    monkeypatch.setattr(backend_app, "try_groq", fake_ai_request)
+    response = client.post("/api/analyse", json={
+        "title": "Restaurant Orders",
+        "raw_request": raw_request,
+    })
+
+    assert response.status_code == 200
+    assert calls == [raw_request]
+    project = response.json()["project"]
+    assert project["id"] == response.json()["id"]
+    assert project["analysis"] == response.json()["analysis"]
+    assert project["brief"] == response.json()["brief"]
+    assert project["questions"]
+    assert project["deliverables"]
+    assert project["history"][0]["event"] == "Initial analysis"
+    assert "owner_id" not in project
+    persisted = client.get(f"/api/projects/{project['id']}").json()
+    assert project["analysis"] == persisted["analysis"]
+    assert project["brief"] == persisted["brief"]
+    assert project["questions"] == persisted["questions"]
+    assert project["deliverables"] == persisted["deliverables"]
+
+
+def test_analysis_timings_do_not_log_client_content(caplog):
+    private_text = "Private food client reference: do not log this."
+    caplog.set_level(logging.INFO, logger="briefready")
+
+    response = client.post("/api/analyse", json={
+        "title": "Timing test",
+        "raw_request": private_text,
+    })
+
+    assert response.status_code == 200
+    events = {record.message for record in caplog.records}
+    assert {
+        "database_connect",
+        "database_query_summary",
+        "brief_generation",
+        "project_persistence",
+        "analysis_request",
+    } <= events
+    assert private_text not in caplog.text
 
 
 def test_answers_reanalyse_and_saved_brief_updates_in_place():
@@ -311,13 +553,17 @@ def test_answers_reanalyse_and_saved_brief_updates_in_place():
         "raw_request": "Build a mobile app. Budget is $5000.",
     }).json()
     project_id = created["id"]
-    detail = client.get(f"/api/projects/{project_id}").json()
+    detail = created["project"]
     audience_question = next(q for q in detail["questions"] if q["category"] == "Users & Audience")
     answered = client.post(
         f"/api/projects/{project_id}/answers",
         json={"answers": {audience_question["id"]: "Freelancers building websites."}},
     )
     assert answered.status_code == 200
+    answer_result = answered.json()
+    assert answer_result["history_entry"]["event"] == "Clarification responses analysed"
+    assert answer_result["questions"]
+    assert answer_result["analysis"]["completeness"] == answer_result["completeness"]
     updated = client.get(f"/api/projects/{project_id}").json()
     audience = next(f for f in updated["analysis"]["findings"] if f["category"] == "Users & Audience")
     assert audience["status"] == "CONFIRMED"

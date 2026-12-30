@@ -1,7 +1,9 @@
 import io
+import logging
 import os
 import re
 import sqlite3
+import time
 import uuid
 import json
 import jwt
@@ -23,6 +25,20 @@ from pydantic import BaseModel, Field
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
+if __package__:
+    from .ai_provider import (
+        AIProviderError,
+        generate_json_completion,
+        is_configured as is_ai_configured,
+    )
+else:
+    from ai_provider import (
+        AIProviderError,
+        generate_json_completion,
+        is_configured as is_ai_configured,
+    )
+
+logger = logging.getLogger("briefready")
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 is_production = bool(os.getenv("RENDER")) or os.getenv("ENVIRONMENT", "").lower() == "production"
@@ -52,14 +68,27 @@ def utcnow():
 
 
 class DatabaseConnection:
-    def __init__(self, connection, is_postgres: bool):
+    def __init__(
+        self,
+        connection,
+        is_postgres: bool,
+        connect_duration_ms: float = 0,
+    ):
         self.connection = connection
         self.is_postgres = is_postgres
+        self.connect_duration_ms = connect_duration_ms
+        self.query_count = 0
+        self.query_duration_ms = 0.0
 
     def execute(self, query: str, parameters=()):
         if self.is_postgres:
             query = query.replace("?", "%s")
-        return self.connection.execute(query, parameters)
+        started = time.perf_counter()
+        try:
+            return self.connection.execute(query, parameters)
+        finally:
+            self.query_count += 1
+            self.query_duration_ms += (time.perf_counter() - started) * 1000
 
     def commit(self):
         self.connection.commit()
@@ -183,20 +212,46 @@ def _normalize_database_url(database_url: str) -> str:
 
 def connect_database(database_url: Optional[str] = None) -> DatabaseConnection:
     database_url = database_url or os.getenv("DATABASE_URL")
-    if database_url:
-        import psycopg
-        from psycopg.rows import dict_row
+    backend = "postgresql" if database_url else "sqlite"
+    started = time.perf_counter()
+    succeeded = False
+    try:
+        if database_url:
+            import psycopg
+            from psycopg.rows import dict_row
 
-        connection = psycopg.connect(
-            _normalize_database_url(database_url),
-            row_factory=dict_row,
-            prepare_threshold=None,
+            connection = psycopg.connect(
+                _normalize_database_url(database_url),
+                row_factory=dict_row,
+                prepare_threshold=None,
+            )
+            succeeded = True
+            return DatabaseConnection(
+                connection,
+                is_postgres=True,
+                connect_duration_ms=(time.perf_counter() - started) * 1000,
+            )
+
+        connection = sqlite3.connect(DB_PATH)
+        connection.row_factory = sqlite3.Row
+        succeeded = True
+        return DatabaseConnection(
+            connection,
+            is_postgres=False,
+            connect_duration_ms=(time.perf_counter() - started) * 1000,
         )
-        return DatabaseConnection(connection, is_postgres=True)
-
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    return DatabaseConnection(connection, is_postgres=False)
+    finally:
+        logger.info(
+            "database_connect",
+            extra={
+                "database_backend": backend,
+                "database_connect_succeeded": succeeded,
+                "database_connect_duration_ms": round(
+                    (time.perf_counter() - started) * 1000,
+                    2,
+                ),
+            },
+        )
 
 
 def get_db() -> Generator[DatabaseConnection, None, None]:
@@ -207,6 +262,15 @@ def get_db() -> Generator[DatabaseConnection, None, None]:
         conn.rollback()
         raise
     finally:
+        logger.info(
+            "database_query_summary",
+            extra={
+                "database_backend": "postgresql" if conn.is_postgres else "sqlite",
+                "database_connect_duration_ms": round(conn.connect_duration_ms, 2),
+                "database_query_count": conn.query_count,
+                "database_query_duration_ms": round(conn.query_duration_ms, 2),
+            },
+        )
         conn.close()
 
 
@@ -288,6 +352,36 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def log_analysis_request_duration(request, call_next):
+    if request.method == "POST" and request.url.path == "/api/analyse":
+        operation = "analysis_request"
+    elif (
+        request.method == "POST"
+        and re.fullmatch(r"/api/projects/[^/]+/answers", request.url.path)
+    ):
+        operation = "analysis_update_request"
+    else:
+        return await call_next(request)
+
+    started = time.perf_counter()
+    response = None
+    try:
+        response = await call_next(request)
+        return response
+    finally:
+        logger.info(
+            operation,
+            extra={
+                "request_duration_ms": round(
+                    (time.perf_counter() - started) * 1000,
+                    2,
+                ),
+                "http_status": response.status_code if response else 500,
+            },
+        )
+
+
 class CategoryFinding(BaseModel):
     category: str
     status: Literal["CONFIRMED", "UNCLEAR", "MISSING"]
@@ -352,46 +446,207 @@ QUESTION_TEMPLATES = {
     "Project Expectations": "What measurable success criteria or approval conditions define completion?",
 }
 
-CATEGORY_PATTERNS = {
-    "Project Objective": re.compile(
-        r"\b(goal|objective|aim|purpose|so that|in order to|"
-        r"increase|reduce|improve|help .{1,40} to)\b",
-        re.IGNORECASE,
+CATEGORY_EVIDENCE_PATTERNS = {
+    "Project Objective": (
+        re.compile(
+            r"\b(?:online\s+)?(?:food[\s-]+ordering|food delivery|"
+            r"restaurant ordering)\s+(?:platform|app|website|service)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:goal|objective|aim|purpose)\b[^,.!?;\n]{0,100}",
+            re.IGNORECASE,
+        ),
     ),
-    "Users & Audience": re.compile(
-        r"\b(for (?:remote workers|freelancers|customers|students|patients|"
-        r"small businesses|design teams|[a-z]+ users)|target audience|"
-        r"primary users|used by|customers|remote workers|freelancers|"
-        r"students|patients|testers)\b",
-        re.IGNORECASE,
+    "Users & Audience": (
+        re.compile(
+            r"\b(?:target audience|primary users?|users? are|used by|"
+            r"for (?:remote workers|freelancers|customers|students|patients|"
+            r"small businesses|design teams|local restaurants?|restaurants?))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:customers?|diners?|restaurants?|restaurant owners?|restaurant staff|"
+            r"remote workers|freelancers|students|patients|testers)\b",
+            re.IGNORECASE,
+        ),
     ),
-    "Functionality": re.compile(
-        r"\b(login|authentication|checkout|payment|inquiry form|booking|"
-        r"search|filter|tracker|reminder|dashboard|store locator|"
-        r"notifications?|upload|chat|integration|feature|check-?ins?)\b",
-        re.IGNORECASE,
+    "Functionality": (
+        re.compile(
+            r"\b(?:food[\s-]+ordering|place\s+(?:food\s+)?orders?|"
+            r"order food|browse\s+(?:the\s+)?(?:restaurant\s+)?menus?|"
+            r"track\s+(?:an?\s+)?orders?|checkout|payments?|bookings?|"
+            r"search|filters?|dashboards?|notifications?|upload|chat|"
+            r"inquiry forms?|integrations?|login|authentication)\b",
+            re.IGNORECASE,
+        ),
     ),
-    "Design": re.compile(
-        r"\b(design|brand|logo|colou?rs?|visual|layout|interface|"
-        r"responsive|mobile|style|typography|modern|simple|attractive|"
-        r"user-friendly)\b",
-        re.IGNORECASE,
+    "Design": (
+        re.compile(
+            r"\bvisual\s+(?:direction|style|identity)\s+"
+            r"(?:(?:is|remains|still)\s+)?(?:unclear|undecided|unspecified)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:design|brand|logo|colou?rs?|layout|interface|responsive|"
+            r"mobile|typography|modern|clean|simple|attractive|user-friendly)\b",
+            re.IGNORECASE,
+        ),
     ),
-    "Project Constraints": re.compile(
-        r"([$€£₹]\s?\d|\bbudget\b|\bcost\b|\b(?:by|before)\s+"
-        r"(?:\w+\s+){0,2}\d{1,2}|\b\d+\s*(?:weeks?|months?|days?)\b|"
-        r"\bdeadline\b|\bplatform\b|\btechnology\b|\btechnical constraint\b)",
-        re.IGNORECASE,
+    "Project Constraints": (
+        re.compile(
+            r"\b(?:project\s+)?budget\b"
+            r"(?:\s+(?:is|of|up to|around))?\s*"
+            r"(?:(?:(?:₹|INR\b|Rs\.?|[$€£])\s*)?"
+            r"\d[\d,]*(?:\.\d+)?(?:\s*(?:lakh(?:s)?|lac|crore|cr))?)?",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"(?:₹|[$€£])\s?\d[\d,]*(?:\.\d+)?"
+            r"(?:\s*(?:lakh(?:s)?|lac|crore|cr))?"
+            r"\s*(?:project\s+)?(?:budget|limit|cap)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b\d+\s*[- ]?(?:days?|weeks?|months?|years?)"
+            r"(?:\s+(?:project\s+)?(?:timeline|deadline))?\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:deadline|timeline|due date)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:by|before|due on)\s+"
+            r"(?:\d{1,2}(?:st|nd|rd|th)?(?:[/-]\d{1,2}(?:[/-]\d{2,4})?)?"
+            r"|[A-Za-z]+\s+\d{1,2}(?:,?\s+\d{4})?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:must use|must run on|only supports?)\s+"
+            r"(?:[A-Za-z0-9_.+-]+\s*){1,5}|"
+            r"\btechnical constraint\b",
+            re.IGNORECASE,
+        ),
     ),
-    "Project Expectations": re.compile(
-        r"\b(acceptance criteria|success metric|success criteria|"
-        r"approval process|sign[- ]off|definition of done|"
-        r"must pass|performance target|quality standard)\b",
-        re.IGNORECASE,
+    "Project Expectations": (
+        re.compile(
+            r"\b(?:no|missing|lack of|without)\b[^.!?\n]{0,50}"
+            r"\b(?:measurable\s+)?(?:success|acceptance)\s+(?:criteria|metrics)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:measurable\s+)?(?:success|acceptance)\s+"
+            r"(?:criteria|metrics)\b[^.!?\n]{0,40}"
+            r"\b(?:missing|not\s+(?:yet\s+)?(?:defined|specified|established|"
+            r"provided|set)|absent|unclear|undefined)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:measurable\s+)?(?:success|acceptance)\s+(?:criteria|metrics)\b|"
+            r"\b(?:approval process|sign[- ]off|definition of done|"
+            r"performance target|quality standard)\b",
+            re.IGNORECASE,
+        ),
     ),
 }
 
-VAGUE_TERMS = ("modern", "simple", "user-friendly", "asap", "attractive", "fast", "maybe", "not sure", "ideally")
+VAGUE_TERMS = (
+    "modern", "clean", "simple", "user-friendly", "asap", "attractive",
+    "fast", "maybe", "not sure", "ideally",
+)
+EXPECTATION_NEGATION = re.compile(
+    r"\b(?:no|missing|lack of|without)\b[^.!?\n]{0,50}"
+    r"\b(?:measurable\s+)?(?:success|acceptance)\s+(?:criteria|metrics)\b|"
+    r"\b(?:measurable\s+)?(?:success|acceptance)\s+(?:criteria|metrics)\b"
+    r"[^.!?\n]{0,40}\b(?:missing|not\s+(?:yet\s+)?(?:defined|specified|"
+    r"established|provided|set)|absent|unclear|undefined)\b",
+    re.IGNORECASE,
+)
+UNCERTAINTY_PATTERN = re.compile(
+    r"\b(?:unclear|not sure|not decided|undecided|unknown|tbd|"
+    r"to be determined|not specified|unspecified|uncertain)\b",
+    re.IGNORECASE,
+)
+MISSING_PATTERN = re.compile(
+    r"\b(?:no|none|missing|not identified|not defined|not provided|"
+    r"not established|not set|absent)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_category_evidence(raw: str, category: str) -> str:
+    patterns = CATEGORY_EVIDENCE_PATTERNS[category]
+    evidence = []
+    seen = set()
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", raw):
+        sentence_patterns = patterns
+        if category == "Project Objective":
+            product_pattern = patterns[0]
+            if product_pattern.search(sentence):
+                sentence_patterns = (product_pattern,)
+        if category == "Project Expectations":
+            negative_patterns = patterns[:2]
+            sentence_patterns = (
+                negative_patterns
+                if any(pattern.search(sentence) for pattern in negative_patterns)
+                else patterns[2:]
+            )
+        elif category == "Project Constraints" and patterns[2].search(sentence):
+            sentence_patterns = tuple(
+                pattern for index, pattern in enumerate(patterns)
+                if index != 3
+            )
+        for pattern in sentence_patterns:
+            for match in pattern.finditer(sentence):
+                snippet = match.group(0).strip(" \t,;:")
+                if category == "Project Objective":
+                    constraint_marker = re.search(
+                        r"\b(?:budget|timeline|deadline|due date|success criteria|"
+                        r"acceptance criteria)\b|"
+                        r"\bwithin\s+\d+\s*[- ]?(?:days?|weeks?|months?|years?)\b|"
+                        r"(?:₹|[$€£])\s?\d|"
+                        r"\b\d+\s*[- ]?(?:days?|weeks?|months?|years?)\b",
+                        snippet,
+                        re.IGNORECASE,
+                    )
+                    if constraint_marker:
+                        snippet = snippet[:constraint_marker.start()].strip()
+                key = snippet.casefold()
+                if snippet and key not in seen:
+                    evidence.append(snippet)
+                    seen.add(key)
+    return "; ".join(evidence)
+
+
+def _is_explicitly_missing(category: str, text: str) -> bool:
+    if category == "Project Expectations":
+        return bool(EXPECTATION_NEGATION.search(text))
+    return bool(MISSING_PATTERN.search(text))
+
+
+def _is_unclear(category: str, text: str) -> bool:
+    if any(
+        re.search(rf"\b{re.escape(term)}\b", text, re.IGNORECASE)
+        for term in VAGUE_TERMS
+    ):
+        return True
+    if UNCERTAINTY_PATTERN.search(text):
+        return True
+    if category == "Project Constraints":
+        if re.search(r"\bbudget\b", text, re.IGNORECASE) and not re.search(
+            r"(?:₹|[$€£]|\bINR\b|\bRs\.?)?\s*\d[\d,]*(?:\.\d+)?",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+        if re.search(r"\b(?:deadline|timeline|due date)\b", text, re.IGNORECASE) and not re.search(
+            r"\b\d+\s*[- ]?(?:days?|weeks?|months?|years?)\b|\b\d{1,2}[/-]\d{1,2}\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
 
 
 def classify_categories(raw: str, clarification_answers: Optional[dict[str, str]] = None):
@@ -400,7 +655,6 @@ def classify_categories(raw: str, clarification_answers: Optional[dict[str, str]
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", raw)
         if sentence.strip()
     ]
-    used_evidence = set()
     findings = []
     questions = []
     vague = sorted({
@@ -412,17 +666,8 @@ def classify_categories(raw: str, clarification_answers: Optional[dict[str, str]
     answers = clarification_answers or {}
 
     for category in CATEGORIES:
-        candidate = next(
-            (
-                sentence for sentence in sentences
-                if CATEGORY_PATTERNS[category].search(sentence)
-                and sentence.casefold() not in used_evidence
-            ),
-            "",
-        )
+        candidate = _extract_category_evidence(raw, category)
         answer = answers.get(category, "").strip()
-        if candidate:
-            used_evidence.add(candidate.casefold())
         evidence_parts = [candidate] if candidate else []
         if answer:
             evidence_parts.append(f"Client clarification: {answer}")
@@ -430,20 +675,19 @@ def classify_categories(raw: str, clarification_answers: Optional[dict[str, str]
 
         status = "MISSING"
         if candidate:
-            candidate_is_vague = any(
-                re.search(rf"\b{re.escape(term)}\b", candidate, re.IGNORECASE)
-                for term in VAGUE_TERMS
-            )
-            status = "UNCLEAR" if candidate_is_vague else "CONFIRMED"
+            if _is_explicitly_missing(category, candidate):
+                status = "MISSING"
+            else:
+                status = "UNCLEAR" if _is_unclear(category, candidate) else "CONFIRMED"
         if answer:
-            unclear_answer = (
-                len(answer) < 3
-                or any(term in answer.casefold() for term in (
-                    "not sure", "not decided", "tbd", "unknown", "depends",
-                    "maybe", "idk", "whatever",
-                ))
-            )
-            status = "UNCLEAR" if unclear_answer else "CONFIRMED"
+            if _is_explicitly_missing(category, answer):
+                status = "MISSING"
+            else:
+                unclear_answer = len(answer) < 3 or _is_unclear(category, answer) or any(
+                    term in answer.casefold()
+                    for term in ("depends", "idk", "whatever")
+                )
+                status = "UNCLEAR" if unclear_answer else "CONFIRMED"
 
         explanation = (
             "The request or client response gives a specific requirement."
@@ -484,13 +728,14 @@ def classify_categories(raw: str, clarification_answers: Optional[dict[str, str]
 
 
 def create_brief(raw: str, analysis: Analysis, title: str):
+    started = time.perf_counter()
     evidence = {finding.category: finding.evidence for finding in analysis.findings}
     unresolved = [
         finding.category
         for finding in analysis.findings
         if finding.status in ("UNCLEAR", "MISSING")
     ]
-    return {
+    brief = {
         "overview": analysis.overview,
         "project_objective": evidence.get("Project Objective") or "To be confirmed",
         "users_and_audience": evidence.get("Users & Audience") or "To be confirmed",
@@ -508,128 +753,262 @@ def create_brief(raw: str, analysis: Analysis, title: str):
             if finding.status == "CONFIRMED" and finding.evidence
         ] or ["Confirm required deliverables after clarification."],
     }
+    logger.info(
+        "brief_generation",
+        extra={
+            "brief_generation_duration_ms": round(
+                (time.perf_counter() - started) * 1000,
+                2,
+            ),
+        },
+    )
+    return brief
 
 
-def record_requirement_history(conn, project_id: str, event: str, analysis, brief, created_at: str):
-    questions = conn.execute(
-        "SELECT category, question, answer FROM questions WHERE project_id = ? ORDER BY created_at, id",
-        (project_id,),
-    ).fetchall()
+def record_requirement_history(
+    conn,
+    project_id: str,
+    event: str,
+    analysis,
+    brief,
+    created_at: str,
+    question_history: Optional[list[dict]] = None,
+):
+    if question_history is None:
+        questions = conn.execute(
+            "SELECT category, question, answer FROM questions "
+            "WHERE project_id = ? ORDER BY created_at, id",
+            (project_id,),
+        ).fetchall()
+        question_history = [dict(row) for row in questions]
+    history_id = str(uuid.uuid4())
     snapshot = {
         "analysis": analysis if isinstance(analysis, dict) else analysis.model_dump(),
         "brief": brief if isinstance(brief, dict) else json.loads(brief),
-        "question_history": [dict(row) for row in questions],
+        "question_history": question_history,
     }
     conn.execute(
         "INSERT INTO requirement_history (id, project_id, event, snapshot, created_at) VALUES (?, ?, ?, ?, ?)",
-        (str(uuid.uuid4()), project_id, event, json.dumps(snapshot), created_at),
+        (history_id, project_id, event, json.dumps(snapshot), created_at),
+    )
+    return {
+        "id": history_id,
+        "event": event,
+        "snapshot": snapshot,
+        "created_at": created_at,
+    }
+
+
+ANALYSIS_RESPONSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overview": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": CATEGORIES},
+                    "status": {
+                        "type": "string",
+                        "enum": ["CONFIRMED", "UNCLEAR", "MISSING"],
+                    },
+                    "evidence": {"type": "string"},
+                    "explanation": {"type": "string"},
+                },
+                "required": ["category", "status", "evidence", "explanation"],
+                "additionalProperties": False,
+            },
+        },
+        "vague_expressions": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "enum": CATEGORIES},
+                    "question": {"type": "string"},
+                    "priority": {"type": "integer"},
+                },
+                "required": ["category", "question", "priority"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["overview", "findings", "vague_expressions", "questions"],
+    "additionalProperties": False,
+}
+
+ANALYSIS_SYSTEM_PROMPT = f"""Analyse client requirements using exactly these six categories: {CATEGORIES}.
+Return one finding for each category, with status CONFIRMED, UNCLEAR, or MISSING.
+Use short, direct quotations from the client text as evidence; never invent or paraphrase evidence.
+A sentence may provide evidence for multiple categories, but assign only category-relevant phrases.
+Do not classify a product description such as an online food-ordering platform as a budget, timeline, or technical constraint.
+Recognize ordering, menu browsing, placing food orders, checkout, and order tracking as functionality when stated.
+Treat negative statements accurately: if success criteria are stated to be missing, the Project Expectations status is MISSING.
+Generate a unique clarification question for each UNCLEAR or MISSING category.
+Return the required JSON fields only."""
+
+
+def _analysis_from_provider_response(data: dict, source: str) -> Analysis:
+    if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+        raise ValueError("Groq response is missing the findings list")
+    supplied_findings = data["findings"]
+    by_category = {}
+    for item in supplied_findings:
+        if not isinstance(item, dict):
+            raise ValueError("Groq response contains an invalid finding")
+        category = item.get("category")
+        if category not in CATEGORIES or category in by_category:
+            raise ValueError("Groq response contains invalid categories")
+        status = item.get("status")
+        evidence = item.get("evidence")
+        explanation = item.get("explanation")
+        if (
+            status not in ("CONFIRMED", "UNCLEAR", "MISSING")
+            or not isinstance(evidence, str)
+            or not isinstance(explanation, str)
+        ):
+            raise ValueError("Groq response contains an invalid finding")
+        evidence = evidence.strip()
+        if evidence and evidence.casefold() not in source.casefold():
+            raise ValueError("Groq response contains evidence absent from the source")
+        if category == "Project Constraints" and evidence and not re.search(
+            r"\bbudget\b|"
+            r"(?:₹|[$€£]|\bINR\b|\bRs\.?)\s?\d|"
+            r"\b\d+\s*[- ]?(?:days?|weeks?|months?|years?)\b|"
+            r"\b(?:deadline|timeline|due date|must use|must run on|"
+            r"only supports?|technical constraint)\b",
+            evidence,
+            re.IGNORECASE,
+        ):
+            status = "MISSING"
+            evidence = ""
+            explanation = "No budget, timeline, or technical constraint was provided."
+        if category == "Project Expectations" and EXPECTATION_NEGATION.search(evidence):
+            status = "MISSING"
+        if status == "CONFIRMED" and not evidence:
+            raise ValueError("Groq marked a category confirmed without evidence")
+        by_category[category] = CategoryFinding(
+            category=category,
+            status=status,
+            evidence=evidence,
+            explanation=explanation,
+        )
+    if set(by_category) != set(CATEGORIES):
+        raise ValueError("Groq response does not contain all six categories")
+
+    vague_expressions = data.get("vague_expressions")
+    questions_data = data.get("questions")
+    overview = data.get("overview")
+    if (
+        not isinstance(vague_expressions, list)
+        or not all(isinstance(item, str) for item in vague_expressions)
+        or not isinstance(questions_data, list)
+        or not isinstance(overview, str)
+    ):
+        raise ValueError("Groq response contains invalid analysis fields")
+
+    question_map = {}
+    for item in questions_data:
+        if not isinstance(item, dict):
+            raise ValueError("Groq response contains an invalid question")
+        category = item.get("category")
+        question = item.get("question")
+        priority = item.get("priority")
+        if (
+            category not in CATEGORIES
+            or not isinstance(question, str)
+            or not question.strip()
+            or not isinstance(priority, int)
+            or isinstance(priority, bool)
+        ):
+            raise ValueError("Groq response contains an invalid question")
+        if category not in question_map:
+            question_map[category] = ClarificationQuestion(
+                category=category,
+                question=question.strip(),
+                priority=max(1, min(3, priority)),
+            )
+
+    findings = [by_category[category] for category in CATEGORIES]
+    questions = [
+        question_map.get(finding.category) or ClarificationQuestion(
+            category=finding.category,
+            question=QUESTION_TEMPLATES[finding.category],
+            priority=1 if finding.status == "UNCLEAR" else 2,
+        )
+        for finding in findings
+        if finding.status != "CONFIRMED"
+    ]
+    weights = {"CONFIRMED": 1.0, "UNCLEAR": 0.5, "MISSING": 0.0}
+    completeness = round(
+        sum(weights[finding.status] for finding in findings) / len(CATEGORIES) * 100
+    )
+    return Analysis(
+        overview=overview.strip() or source[:300],
+        findings=findings,
+        vague_expressions=list(dict.fromkeys(vague_expressions)),
+        questions=questions,
+        completeness=completeness,
+        ai_status="connected",
     )
 
 
-def try_gemini(raw: str):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        return None, "Gemini API key is not configured"
+def try_groq(raw: str):
+    if not is_ai_configured():
+        return None, "Groq API key is not configured"
+    source = raw[:12000]
+    started = time.perf_counter()
     try:
-        from google import genai
-        from google.genai import types
+        response_text = generate_json_completion(
+            ANALYSIS_SYSTEM_PROMPT,
+            source,
+            "briefready_requirement_analysis",
+            ANALYSIS_RESPONSE_SCHEMA,
+        )
+    except AIProviderError as exc:
+        logger.warning(
+            "ai_request_failed",
+            extra={
+                "ai_provider": "groq",
+                "ai_request_duration_ms": round(
+                    (time.perf_counter() - started) * 1000,
+                    2,
+                ),
+                "ai_http_status": exc.status_code,
+                "ai_error_type": type(exc).__name__,
+            },
+        )
+        return None, str(exc)
 
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=30000),
+    logger.info(
+        "ai_request_completed",
+        extra={
+            "ai_provider": "groq",
+            "ai_request_duration_ms": round(
+                (time.perf_counter() - started) * 1000,
+                2,
+            ),
+            "ai_request_succeeded": True,
+        },
+    )
+    try:
+        data = json.loads(response_text)
+        analysis = _analysis_from_provider_response(data, source)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        logger.warning(
+            "ai_response_validation_failed",
+            extra={
+                "ai_provider": "groq",
+                "ai_error_type": type(exc).__name__,
+            },
         )
-        prompt = f"""Analyse the following client request and return only valid JSON.
-Use exactly these categories: {CATEGORIES}.
-For each category return: category, status (CONFIRMED, UNCLEAR, or MISSING), evidence (direct evidence only or empty), and explanation.
-Do not repeat the same sentence across categories.
-Do not invent requirements.
-Detect vague expressions and generate a unique clarification question for each UNCLEAR or MISSING category.
-Return JSON with overview, findings, vague_expressions, and questions (category, question, priority).
-Do not include markdown.
-Client request and clarification answers:
-{raw[:12000]}"""
-        response = client.models.generate_content(
-            model=os.getenv("GEMINI_MODEL", "gemini-flash-latest"),
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
-        if not response.text:
-            return None, "Gemini returned an empty response"
-        data = json.loads(response.text.strip())
-        if not isinstance(data.get("findings"), list):
-            raise ValueError("Gemini response is missing the findings list")
-        findings = []
-        for finding in data["findings"]:
-            status = str(finding.get("status", "MISSING")).upper()
-            if status not in ("CONFIRMED", "UNCLEAR", "MISSING"):
-                status = "MISSING"
-            findings.append(CategoryFinding(
-                category=finding.get("category", ""),
-                status=status,
-                evidence=finding.get("evidence", ""),
-                explanation=finding.get("explanation", ""),
-            ))
-        by_category = {finding.category: finding for finding in findings if finding.category in CATEGORIES}
-        seen_evidence = set()
-        normalized_findings = []
-        for category in CATEGORIES:
-            finding = by_category.get(category, CategoryFinding(
-                category=category,
-                status="MISSING",
-                explanation="No clear requirement was provided for this category.",
-            ))
-            evidence_key = finding.evidence.strip().casefold()
-            if evidence_key and evidence_key in seen_evidence:
-                finding.evidence = ""
-                if finding.status == "CONFIRMED":
-                    finding.status = "MISSING"
-            elif evidence_key:
-                seen_evidence.add(evidence_key)
-            if finding.status == "CONFIRMED" and not finding.evidence.strip():
-                finding.status = "MISSING"
-            normalized_findings.append(finding)
-        findings = normalized_findings
-        question_map = {}
-        for item in data.get("questions", []):
-            category = item.get("category")
-            question = str(item.get("question", "")).strip()
-            if category in CATEGORIES and question and category not in question_map:
-                question_map[category] = ClarificationQuestion(
-                    category=category,
-                    question=question,
-                    priority=max(1, min(3, int(item.get("priority", 2)))),
-                )
-        questions = [
-            question_map.get(finding.category) or ClarificationQuestion(
-                category=finding.category,
-                question=QUESTION_TEMPLATES[finding.category],
-                priority=1 if finding.status == "UNCLEAR" else 2,
-            )
-            for finding in findings
-            if finding.status != "CONFIRMED"
-        ]
-        weights = {"CONFIRMED": 1.0, "UNCLEAR": 0.5, "MISSING": 0.0}
-        completeness = round(sum(weights[f.status] for f in findings) / len(CATEGORIES) * 100)
-        return Analysis(
-            overview=data.get("overview", raw[:300]),
-            findings=findings,
-            vague_expressions=data.get("vague_expressions", []),
-            questions=questions,
-            completeness=completeness,
-            ai_status="connected",
-        ), "connected"
-    except Exception as exc:
-        message = str(exc).lower()
-        code = getattr(exc, "code", None)
-        if callable(code):
-            code = code()
-        if code in (401, 403) or "api key" in message or "unauthorized" in message or "permission_denied" in message:
-            return None, "Gemini rejected the API key"
-        if code == 429 or "429" in message or "quota" in message or "resource_exhausted" in message:
-            return None, "Gemini quota exceeded"
-        if "deadline" in message or "timeout" in message or "timed out" in message:
-            return None, "Gemini request timed out"
-        return None, f"Gemini request failed ({type(exc).__name__})"
+        return None, "Groq returned invalid structured output"
+    return analysis, "connected"
 
 
 @app.get("/api/health")
@@ -642,8 +1021,12 @@ def health():
             conn.close()
     except Exception as exc:
         raise HTTPException(503, "Database unavailable") from exc
-    key_configured = bool(os.getenv("GEMINI_API_KEY"))
-    return {"status": "ok", "database": "connected", "gemini_configured": key_configured}
+    return {
+        "status": "ok",
+        "database": "connected",
+        "ai_configured": is_ai_configured(),
+        "gemini_configured": False,
+    }
 
 
 @app.post("/api/analyse")
@@ -652,7 +1035,7 @@ def analyse(
     conn: DatabaseConnection = Depends(get_db),
     user_id: str = Depends(get_current_user),
 ):
-    ai_result, ai_status = try_gemini(request.raw_request)
+    ai_result, ai_status = try_groq(request.raw_request)
     analysis = ai_result or classify_categories(request.raw_request)
     analysis.ai_status = ai_status
     title = request.title or "Untitled Project"
@@ -660,6 +1043,7 @@ def analyse(
     project_id = str(uuid.uuid4())
     now = utcnow()
     status = "Ready for planning" if analysis.completeness >= 75 else "Needs clarification"
+    persistence_started = time.perf_counter()
     conn.execute(
         "INSERT INTO projects "
         "(id, title, raw_request, status, completeness, analysis, brief, created_at, updated_at, owner_id) "
@@ -667,22 +1051,100 @@ def analyse(
         (project_id, title, request.raw_request, status, analysis.completeness,
          analysis.model_dump_json(), __import__("json").dumps(brief), now, now, user_id),
     )
+    question_rows = []
     for question in sorted(analysis.questions, key=lambda item: item.priority):
+        question_row = {
+            "id": str(uuid.uuid4()),
+            "project_id": project_id,
+            "category": question.category,
+            "question": question.question,
+            "answer": None,
+            "priority": question.priority,
+            "created_at": now,
+        }
         conn.execute(
             "INSERT INTO questions (id, project_id, category, question, answer, priority, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (str(uuid.uuid4()), project_id, question.category, question.question, None, question.priority, now),
+            (
+                question_row["id"],
+                project_id,
+                question.category,
+                question.question,
+                None,
+                question.priority,
+                now,
+            ),
         )
+        question_rows.append(question_row)
+    deliverable_rows = []
     for item in brief["deliverables"]:
+        deliverable_row = {
+            "id": str(uuid.uuid4()),
+            "project_id": project_id,
+            "title": item,
+            "complete": 0,
+        }
         conn.execute(
             "INSERT INTO deliverables (id, project_id, title, complete) VALUES (?, ?, ?, ?)",
-            (str(uuid.uuid4()), project_id, item, 0),
+            (deliverable_row["id"], project_id, item, 0),
         )
+        deliverable_rows.append(deliverable_row)
     conn.execute(
         "INSERT INTO project_reviews (project_id, updated_at) VALUES (?, ?)",
         (project_id, now),
     )
-    record_requirement_history(conn, project_id, "Initial analysis", analysis, brief, now)
+    question_history = [
+        {
+            "category": question["category"],
+            "question": question["question"],
+            "answer": question["answer"],
+        }
+        for question in sorted(
+            question_rows,
+            key=lambda item: (item["created_at"], item["id"]),
+        )
+    ]
+    history_entry = record_requirement_history(
+        conn,
+        project_id,
+        "Initial analysis",
+        analysis,
+        brief,
+        now,
+        question_history=question_history,
+    )
     conn.commit()
+    logger.info(
+        "project_persistence",
+        extra={
+            "persistence_operation": "initial_analysis",
+            "persistence_duration_ms": round(
+                (time.perf_counter() - persistence_started) * 1000,
+                2,
+            ),
+        },
+    )
+    project_data = {
+        "id": project_id,
+        "title": title,
+        "raw_request": request.raw_request,
+        "status": status,
+        "completeness": analysis.completeness,
+        "analysis": analysis.model_dump(),
+        "brief": brief,
+        "created_at": now,
+        "updated_at": now,
+        "questions": sorted(
+            question_rows,
+            key=lambda item: (item["priority"], item["created_at"]),
+        ),
+        "deliverables": deliverable_rows,
+        "history": [history_entry],
+        "review": {
+            "client_reviewed_at": None,
+            "developer_reviewed_at": None,
+            "updated_at": now,
+        },
+    }
     return {
         "id": project_id,
         "title": title,
@@ -690,6 +1152,7 @@ def analyse(
         "analysis": analysis.model_dump(),
         "brief": brief,
         "ai_status": ai_status,
+        "project": project_data,
     }
 
 
@@ -783,19 +1246,25 @@ def submit_answers(
     user_id: str = Depends(get_current_user),
 ):
     project = require_owned_project(conn, project_id, user_id)
+    question_rows = [
+        dict(row)
+        for row in conn.execute(
+            "SELECT * FROM questions WHERE project_id = ?",
+            (project_id,),
+        ).fetchall()
+    ]
+    questions_by_id = {question["id"]: question for question in question_rows}
     for question_id, answer in payload.answers.items():
-        question = conn.execute(
-            "SELECT id FROM questions WHERE id = ? AND project_id = ?",
-            (question_id, project_id),
-        ).fetchone()
+        question = questions_by_id.get(question_id)
         if not question:
             raise HTTPException(400, "A clarification question does not belong to this project")
+        normalized_answer = answer.strip() or None
         conn.execute(
             "UPDATE questions SET answer = ? WHERE id = ? AND project_id = ?",
-            (answer.strip() or None, question_id, project_id),
+            (normalized_answer, question_id, project_id),
         )
-    rows = conn.execute("SELECT * FROM questions WHERE project_id = ?", (project_id,)).fetchall()
-    answered_rows = [row for row in rows if row["answer"]]
+        question["answer"] = normalized_answer
+    answered_rows = [row for row in question_rows if row["answer"]]
     answers_by_category = {}
     for row in answered_rows:
         answers_by_category[row["category"]] = row["answer"]
@@ -804,39 +1273,102 @@ def submit_answers(
         for row in answered_rows
     )
     combined = f"{project['raw_request']}\n\nClarification responses:\n{answer_text}"
-    ai_result, ai_status = try_gemini(combined)
+    ai_result, ai_status = try_groq(combined)
     analysis = ai_result or classify_categories(project["raw_request"], answers_by_category)
     analysis.ai_status = ai_status
     brief = create_brief(combined, analysis, project["title"])
     now = utcnow()
+    persistence_started = time.perf_counter()
+    known_questions = {
+        (question["category"], question["question"])
+        for question in question_rows
+    }
     for question in analysis.questions:
-        exists = conn.execute(
-            "SELECT 1 FROM questions WHERE project_id = ? AND category = ? AND question = ?",
-            (project_id, question.category, question.question),
-        ).fetchone()
-        if not exists:
-            conn.execute(
-                "INSERT INTO questions (id, project_id, category, question, answer, priority, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
-                (str(uuid.uuid4()), project_id, question.category, question.question, question.priority, now),
-            )
+        key = (question.category, question.question)
+        if key in known_questions:
+            continue
+        question_row = {
+            "id": str(uuid.uuid4()),
+            "project_id": project_id,
+            "category": question.category,
+            "question": question.question,
+            "answer": None,
+            "priority": question.priority,
+            "created_at": now,
+        }
+        conn.execute(
+            "INSERT INTO questions (id, project_id, category, question, answer, priority, created_at) VALUES (?, ?, ?, ?, NULL, ?, ?)",
+            (
+                question_row["id"],
+                project_id,
+                question.category,
+                question.question,
+                question.priority,
+                now,
+            ),
+        )
+        question_rows.append(question_row)
+        known_questions.add(key)
+    question_rows.sort(
+        key=lambda item: (item["priority"], item["created_at"], item["id"])
+    )
+    question_history = [
+        {
+            "category": question["category"],
+            "question": question["question"],
+            "answer": question["answer"],
+        }
+        for question in sorted(
+            question_rows,
+            key=lambda item: (item["created_at"], item["id"]),
+        )
+    ]
+    status = (
+        "Ready for planning"
+        if analysis.completeness >= 75
+        else "Needs clarification"
+    )
     conn.execute(
         "UPDATE projects SET analysis = ?, brief = ?, completeness = ?, status = ?, updated_at = ? WHERE id = ?",
         (
             __import__("json").dumps(analysis.model_dump()),
             __import__("json").dumps(brief),
             analysis.completeness,
-            "Ready for planning" if analysis.completeness >= 75 else "Needs clarification",
+            status,
             now,
             project_id,
         ),
     )
-    record_requirement_history(conn, project_id, "Clarification responses analysed", analysis, brief, now)
+    history_entry = record_requirement_history(
+        conn,
+        project_id,
+        "Clarification responses analysed",
+        analysis,
+        brief,
+        now,
+        question_history=question_history,
+    )
     conn.commit()
+    logger.info(
+        "project_persistence",
+        extra={
+            "persistence_operation": "analysis_update",
+            "persistence_duration_ms": round(
+                (time.perf_counter() - persistence_started) * 1000,
+                2,
+            ),
+        },
+    )
     return {
         "completeness": analysis.completeness,
         "answered": len(answered_rows),
-        "status": "Ready for planning" if analysis.completeness >= 75 else "Needs clarification",
+        "status": status,
         "ai_status": ai_status,
+        "analysis": analysis.model_dump(),
+        "brief": brief,
+        "questions": question_rows,
+        "history_entry": history_entry,
+        "updated_at": now,
     }
 
 
